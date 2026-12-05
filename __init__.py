@@ -51,17 +51,12 @@ def _on_llm_execution(
 
 
 def _session_id() -> str:
-    """The session a slash command was typed in.
-
-    Hermes has no public plugin API for this yet, so this reads the same session context the
-    command dispatcher binds (``HERMES_SESSION_ID``). That matches the ``session_id`` the
-    middleware receives, including across the turn-isolation process split (docs/probes/).
-    """
+    """Return the session bound in the current gateway context, or an empty string."""
     try:
-        from gateway.session_context import get_session_env
+        from gateway.session_context import bound_session_env
     except ImportError:
         return ""
-    return get_session_env("HERMES_SESSION_ID") or ""
+    return bound_session_env("HERMES_SESSION_ID")
 
 
 def _tier_word(tier: str) -> str:
@@ -87,17 +82,15 @@ def _status_text(session_id: str) -> str:
     return "\n".join(lines)
 
 
-def _lbfast(raw_args: str) -> str:
-    session_id = _session_id()
-    arg = (raw_args or "").strip().lower()
-    if arg in ("", "status"):
-        if not session_id:
-            return "No active session."
-        return _status_text(session_id)
-    if arg not in lbcore.FAST_MODES:
+def _lbfast(raw_args: str, session_id: str | None = None) -> str:
+    arg = (raw_args or "").strip().lower() or "status"
+    if arg != "status" and arg not in lbcore.FAST_MODES:
         return "Usage: /lbfast on|off|auto|status"
+    session_id = _session_id() if session_id is None else session_id.strip()
     if not session_id:
-        return "No session to apply this to."
+        return "No active session."
+    if arg == "status":
+        return _status_text(session_id)
     lbcore.set_fast(session_id, arg)
     note = " The priority tier uses more of your subscription quota." if arg != "off" else ""
     return f"codex-lb fast mode {arg} for this session.{note}"

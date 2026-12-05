@@ -15,6 +15,7 @@ import threading
 import types
 import urllib.error
 import urllib.request
+from contextvars import Context
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import Mock
@@ -401,9 +402,32 @@ def test_session_id_uses_dispatcher_context(plugin, monkeypatch):
     monkeypatch.setenv("HERMES_SESSION_ID", "process")
     monkeypatch.setitem(sys.modules, "gateway.session_context", None)
     assert plugin.mod._session_id() == ""
-    context = types.SimpleNamespace(get_session_env={"HERMES_SESSION_ID": "current"}.get)
+    context = types.SimpleNamespace(get_session_env={"HERMES_SESSION_ID": "process"}.get)
     monkeypatch.setitem(sys.modules, "gateway.session_context", context)
-    assert plugin.mod._session_id() == "current"
+    assert plugin.mod._session_id() == ""
+
+
+def test_lbfast_uses_the_explicit_or_bound_session(plugin, monkeypatch):
+    from gateway.session_context import scoped_current_session_id
+    from hermes_cli.plugin_command_dispatch import invoke_plugin_command
+
+    monkeypatch.setenv("HERMES_SESSION_ID", "other-session")
+    fresh = Context()
+    command = plugin.mod._lbfast
+    assert fresh.run(plugin.mod._session_id) == ""
+    with monkeypatch.context() as guard:
+        guard.setattr(plugin.core, "_db", lambda: pytest.fail("Session storage requires an active session"))
+        for arg in ("status", "on"):
+            assert fresh.run(command, arg) == "No active session."
+
+    assert "on for this session" in fresh.run(invoke_plugin_command, command, "on", session_id=" explicit-session ")
+    assert "fast mode: on" in fresh.run(command, "status", session_id="explicit-session")
+    with scoped_current_session_id("bound-session"):
+        assert plugin.mod._session_id() == "bound-session"
+        assert "fast mode: off" in command("status", session_id=None)
+        assert "fast mode: on" in command("status", session_id="explicit-session")
+        assert command("on", session_id=" ") == "No active session."
+    assert plugin.core.get_fast("other-session") == "off"
 
 
 def test_listed_credits_have_complete_identifiers(plugin, monkeypatch):
