@@ -36,9 +36,12 @@ def _on_llm_request(
         extra = request.get("extra_body")
         if request.get("service_tier") or (isinstance(extra, Mapping) and extra.get("service_tier")):
             return None
-        if not lbcore.is_codex_lb_url(base_url):
+        if not lbcore._norm_url(base_url):
             return None
-        if not lbcore.wants_priority(str(session_id or ""), api_call_count, turn_id=turn_id):
+        cfg = lbcore.settings()
+        if not lbcore.is_codex_lb_url(base_url, cfg):
+            return None
+        if not lbcore.wants_priority(str(session_id or ""), api_call_count, turn_id=turn_id, cfg=cfg):
             return None
     except Exception:
         log.debug("Could not determine the requested tier", exc_info=True)
@@ -55,14 +58,16 @@ def _on_llm_execution(
 ) -> Any:
     result = next_call(request)
     try:
-        if lbcore.is_codex_lb_url(base_url):
-            requested = None
-            if isinstance(request, Mapping):
-                requested = request.get("service_tier")
-                extra = request.get("extra_body")
-                if isinstance(extra, Mapping):
-                    requested = extra.get("service_tier", requested)
-            lbcore.record_tier(str(session_id or ""), requested, getattr(result, "service_tier", None))
+        if lbcore._norm_url(base_url):
+            cfg = lbcore.settings()
+            if lbcore.is_codex_lb_url(base_url, cfg):
+                requested = None
+                if isinstance(request, Mapping):
+                    requested = request.get("service_tier")
+                    extra = request.get("extra_body")
+                    if isinstance(extra, Mapping):
+                        requested = extra.get("service_tier", requested)
+                lbcore.record_tier(str(session_id or ""), requested, getattr(result, "service_tier", None))
     except Exception:  # counters must never fail a model call
         log.debug("Could not record served tier", exc_info=True)
     return result
@@ -82,7 +87,8 @@ def _tier_word(tier: str) -> str:
 
 
 def _status_text(session_id: str) -> str:
-    current = lbcore.get_fast(session_id)
+    cfg = lbcore.settings()
+    current = lbcore.get_fast(session_id, cfg=cfg)
     summary = lbcore.tier_summary(session_id)
     lines = [f"codex-lb fast mode: {current}"]
     if summary["priority_requested"]:
@@ -95,7 +101,7 @@ def _status_text(session_id: str) -> str:
             )
     if (last := summary["last"]) is not None:
         lines.append(f"last request: asked {last['requested']}, reported {_tier_word(last['served'])}")
-    if not lbcore.base_urls():
+    if not lbcore.base_urls(cfg):
         lines.append("No codex-lb base URL configured: set base_urls in the plugin's settings.")
     return "\n".join(lines)
 
