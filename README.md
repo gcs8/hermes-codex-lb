@@ -76,9 +76,10 @@ The same settings live in `config.yaml` under `plugins.entries.codex-lb.settings
 
 ## Known limits
 
-- `/lbfast` reads the session id from Hermes's session context
-  (`gateway.session_context`), which isn't a documented plugin API yet;
-  `hermes plugins validate` warns about it.
+- Hermes 0.23.6 or later passes `session_id` directly to `/lbfast`. When the caller
+  omits it, the command checks `gateway.session_context.bound_session_env`, a private
+  fallback that triggers a warning from `hermes plugins validate`. Without an active
+  session, the command returns “No active session.”
 - The built-in `/fast` and the model picker's Fast toggle don't drive this; use `/lbfast`.
   If you had `agent.service_tier` set, it does nothing on a codex-lb provider anyway.
 - Per-account detail and error breakdowns need a summary endpoint in codex-lb

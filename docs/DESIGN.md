@@ -14,18 +14,19 @@ Hermes core deliberately sends `service_tier` only to first-party endpoints
 (NousResearch/hermes-agent#78097, closed not planned). A plugin is the supported
 way for a user to opt their own gateway in.
 
-## Surfaces used (Hermes >= 0.22.0)
+## Surfaces used (Hermes >= 0.23.6)
 
-Most of these are documented plugin APIs, with one private-API caveat: `/lbfast` reads the
-active session id through `gateway.session_context.bound_session_env("HERMES_SESSION_ID")`
-(with no process-environment fallback) because Hermes does not yet expose a public command-context
-session-id API (`hermes plugins validate` warns on this import). No core patching (catalog rule 9).
+Hermes passes `session_id` directly to the `/lbfast` command handler. When the caller omits
+it, the handler checks `gateway.session_context.bound_session_env("HERMES_SESSION_ID")`.
+This private fallback triggers a warning from `hermes plugins validate`. If neither source
+supplies an active session, the command returns before reading or writing session state.
+The plugin uses these interfaces without patching Hermes core (catalog rule 9).
 
 | Need | Surface | Notes |
 |---|---|---|
 | Add `service_tier: priority` to codex-lb requests | `ctx.register_middleware("llm_request", ...)` | Receives `request`, `provider`, `base_url`, `session_id`; returns `{"request": {...}}`. Only touches requests whose `base_url` matches a configured codex-lb URL. |
 | Read the tier the response reported | `ctx.register_middleware("llm_execution", ...)` | Wraps the provider call; reads `service_tier` off the returned response. The `post_api_request` hook payload doesn't carry the reported tier (raw usage is stripped), so the execution wrapper is the public way to see it. Verified on v0.22.0: docs/probes/. |
-| Per-session switch | `ctx.register_command("lbfast", ...)` | `/lbfast on|off|auto|status`. Under turn isolation the command runs in the parent process and requests run in the compute-host child, so state lives in `plugin_db("codex-lb", "state.db")` (SQLite) keyed by `HERMES_SESSION_ID` (read via `gateway.session_context`), never in memory. |
+| Per-session switch | `ctx.register_command("lbfast", ...)` | `/lbfast on\|off\|auto\|status`. Under turn isolation the command runs in the parent process and requests run in the compute-host child, so state lives in `plugin_db("codex-lb", "state.db")` (SQLite) keyed by the active session ID. |
 | Usage numbers | codex-lb `GET /v1/usage` with a proxy API key | Totals, credit limits, primary/secondary pool windows (queried against `base_urls[0]`). |
 | Per-account / error detail | codex-lb `GET /v1/lb/summary` | Doesn't exist yet: gcs8/codex-lb#1 (read-only, key-scoped, off by default). |
 | Desktop UI | `desktop/plugin.js` via `@hermes/plugin-sdk` | Status-bar chip (5h/weekly pool remaining % with status dot and fast-request count tooltip) and a Codex-LB page. Data comes from the plugin's Python backend (`ctx.rest`), so the API key never reaches the renderer. |

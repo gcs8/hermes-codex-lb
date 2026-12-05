@@ -257,6 +257,34 @@ def post_redeem(client, redeem_id="r"):
     return client.post("/api/plugins/codex-lb/reset-credits/redeem", json={"account_id": "a", "redeem_id": redeem_id})
 
 
+def test_decoder_recursion_returns_502_and_audits_failed_redeem(api, monkeypatch):
+    client, core, cfg = api
+    cfg["mode"] = "read_write"
+    mock_response(monkeypatch, b"[]")
+    monkeypatch.setattr(core, "json", Mock(wraps=json))
+    core.json.loads.side_effect = RecursionError
+    detail = "codex-lb unreachable: RecursionError"
+    for response in (client.get("/api/plugins/codex-lb/usage"), post_redeem(client)):
+        assert response.status_code == 502
+        assert response.json()["detail"] == detail
+    assert [(row["ok"], row["detail"]) for row in core.redeem_history()] == [(False, detail)]
+
+
+def test_reset_credits_route_preserves_expiry_values(api, monkeypatch):
+    client, core, _ = api
+    iso = "2026-10-20T00:00:00Z"
+    fields = [
+        {"expiredAt": 0, "expired_at": 1792454400}, {"expiredAt": "0"}, {"expiredAt": 1792454400},
+        {"expired_at": 0}, {"expiredAt": iso}, {"expiredAt": True}, {"expiredAt": False}, {"expiredAt": "soon"},
+    ]
+    rows = [{"account_id": "a", "redeem_id": str(i), **expiry} for i, expiry in enumerate(fields)]
+    mock_response(monkeypatch, json.dumps(rows).encode())
+    monkeypatch.setattr(core, "reset_credits", core._DEFAULT_RESET_CREDITS)
+    response = client.get("/api/plugins/codex-lb/reset-credits")
+    assert response.status_code == 200
+    assert [row["expires_at"] for row in response.json()["credits"]] == [0, "0", 1792454400, 0, iso, None, None, None]
+
+
 @pytest.mark.parametrize("result", [{"ok": True}, {"redeemed": True}, {"code": "reset"}])
 def test_redeem_reports_audit_warning(api, monkeypatch, result):
     client, core, cfg = api
