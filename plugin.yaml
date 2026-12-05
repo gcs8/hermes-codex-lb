@@ -7,7 +7,7 @@ author: gcs8
 license: MIT
 homepage: https://github.com/gcs8/hermes-codex-lb
 tags: [codex-lb, codex, openai, gateway, usage]
-requires_hermes: ">=0.22.0"
+requires_hermes: ">=0.23.6"
 provides_tools: []
 provides_hooks: []
 provides_middleware: [llm_request, llm_execution]

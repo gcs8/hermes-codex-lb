@@ -1139,6 +1139,7 @@ test('CreditsSection closes dialog and disables redemption when /status returns 
 
   const section = findSectionByTitle(tree, 'Banked reset credits')
   assert.equal(findAll(section, n => n.type === Button).length, 0, '404 status must disable/hide Redeem buttons despite cached read_write data')
+  assert.equal(findAll(section, n => n.type === Tip)[0].props.label, 'Backend status is unavailable; redeeming is disabled')
 
   const dialog = findAll(tree, n => n.type === ConfirmDialog)[0]
   assert.equal(dialog.props.open, false, 'dialog must close immediately when /status returns 404')

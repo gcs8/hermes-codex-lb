@@ -431,7 +431,7 @@ def _migrate_db(conn) -> None:
         if not _has_turn_id_column(conn):  # Another process may have migrated while we waited.
             conn.execute("ALTER TABLE turn_window ADD COLUMN turn_id TEXT NOT NULL DEFAULT ''")
         if conn.execute("PRAGMA user_version").fetchone()[0] < _SCHEMA_VERSION:
-            rows = conn.execute("SELECT session_id, requested, served, n, last_at FROM tier_counts").fetchall()
+            rows = conn.execute("SELECT session_id, requested, served, n, last_at FROM tier_counts")
             legacy_rows = [
                 (sid, req, served, n, last_at)
                 for sid, req, served, n, last_at in rows
@@ -1125,6 +1125,8 @@ def _request(
                 raise CodexLbError("codex-lb unreachable: IncompleteRead")
             try:
                 parsed = json.loads(raw or b"null", parse_constant=_finite_float, parse_float=_finite_float)
+            except RecursionError:
+                raise CodexLbError("codex-lb unreachable: RecursionError", source="upstream") from None
             except ValueError:
                 raise CodexLbError(f"Invalid upstream response for {path}") from None
             keep = not resp.will_close and resp.isclosed() and conn.sock is not None
@@ -1299,6 +1301,16 @@ def mask_email(email: Any) -> str:
     return f"{name[:2]}…@{domain}"
 
 
+def _credit_expiry(value: Any) -> int | float | str | None:
+    if not isinstance(value, str):
+        return _number(value)
+    value = value.strip()
+    if _timestamp(value):
+        return value
+    numeric = re.fullmatch(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?", value)
+    return value if numeric and math.isfinite(float(value)) else None
+
+
 def _fetch_reset_credits(base_url: str, key: str) -> list[dict[str, Any]]:
     raw = (
         _request("GET", "/reset-credit", base_url=base_url, key=key)
@@ -1314,13 +1326,15 @@ def _fetch_reset_credits(base_url: str, key: str) -> list[dict[str, Any]]:
         account_id = _credit_id(entry.get("account_id"))
         redeem_id = _credit_id(entry.get("redeem_id"))
         if account_id and redeem_id:
-            expiry = entry.get("expiredAt") or entry.get("expired_at")
+            expiry = entry.get("expiredAt")
+            if expiry is None:
+                expiry = entry.get("expired_at")
             credits.append(
                 {
                     "account_id": account_id,
                     "redeem_id": redeem_id,
                     "account": mask_email(entry.get("email")),
-                    "expires_at": expiry if _timestamp(expiry) else None,
+                    "expires_at": _credit_expiry(expiry),
                 }
             )
     return credits

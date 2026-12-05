@@ -371,7 +371,9 @@ function CreditsSection({ canRedeem, enabled = true }) {
                         children: 'Redeem'
                       })
                     : jsx(Tip, {
-                        label: 'Set Access mode to read_write in Settings → Plugins → codex-lb',
+                        label: enabled
+                          ? 'Set Access mode to read_write in Settings → Plugins → codex-lb'
+                          : 'Backend status is unavailable; redeeming is disabled',
                         children: jsx(Badge, { variant: 'muted', children: 'read-only' })
                       })
                 ]

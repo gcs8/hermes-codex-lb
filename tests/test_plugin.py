@@ -398,6 +398,41 @@ def test_reset_credits_mask_email(lb):
     assert "someone" not in json.dumps(credits)
 
 
+def test_usage_maps_decoder_recursion_to_upstream_error(lb, monkeypatch):
+    monkeypatch.setattr(lb.core, "json", Mock(wraps=json))
+    lb.core.json.loads.side_effect = RecursionError
+    with pytest.raises(lb.core.CodexLbError, match="^codex-lb unreachable: RecursionError$") as err:
+        lb.core.usage()
+    assert (err.value.source, err.value.status) == ("upstream", 502)
+
+
+@pytest.mark.parametrize(("fields", "expected"), [
+    ({"expiredAt": 0, "expired_at": 1792454400}, 0),
+    ({"expired_at": 0}, 0),
+    ({"expiredAt": None, "expired_at": "0"}, "0"),
+    ({"expiredAt": "0"}, "0"),
+    ({"expiredAt": 1792454400}, 1792454400),
+    ({"expiredAt": 1792454400.5}, 1792454400.5),
+    ({"expiredAt": "1792454400000"}, "1792454400000"),
+    ({"expiredAt": "2026-10-20T00:00:00Z"}, "2026-10-20T00:00:00Z"),
+    ({"expiredAt": True}, None),
+    ({"expiredAt": False, "expired_at": 1792454400}, None),
+    ({"expiredAt": float("inf")}, None),
+    ({"expiredAt": float("-inf")}, None),
+    ({"expiredAt": float("nan")}, None),
+    ({"expiredAt": "NaN"}, None),
+    ({"expiredAt": "1e400"}, None),
+    ({"expiredAt": "account@example.test"}, None),
+    ({"expiredAt": "soon"}, None),
+])
+def test_reset_credits_expiry(plugin, monkeypatch, fields, expected):
+    rows = [{"account_id": "a", "redeem_id": "r", **fields}]
+    monkeypatch.setattr(plugin.core, "_request", lambda *args: rows)
+    expiry = plugin.core.reset_credits()[0]["expires_at"]
+    assert type(expiry) is type(expected)
+    assert expiry == expected
+
+
 def test_redeem_refused_in_read_only(lb):
     with pytest.raises(lb.core.CodexLbError) as err:
         lb.core.redeem("acc1", "r1")
