@@ -4,12 +4,16 @@ from __future__ import annotations
 
 import asyncio
 import importlib.util
+import io
 import json
 import os
+import sqlite3
 import sys
 import threading
+import urllib.error
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from unittest.mock import Mock
 
 import httpx
 import pytest
@@ -38,15 +42,17 @@ def api(tmp_path, monkeypatch):
     cfg = {"base_urls": ["http://lb.test/v1"], "mode": "read_only"}
     monkeypatch.setattr(core, "settings", lambda: dict(cfg))
     monkeypatch.setattr(core, "api_key", lambda: "k")
-    monkeypatch.setattr(core, "usage", lambda: {"pool_remaining_percent": {"primary": 50.0, "secondary": 80.0}})
-    monkeypatch.setattr(core, "reset_credits", lambda: [{"account_id": "a", "account": "so…@x.com", "redeem_id": "r"}])
+    monkeypatch.setattr(
+        core, "reset_credits", lambda: [{"account_id": "a", "account": "so…@account.test", "redeem_id": "r"}]
+    )
     app = FastAPI()
     app.include_router(mod.router, prefix="/api/plugins/codex-lb")
     return TestClient(app), core, cfg
 
 
-def test_status_and_usage(api):
+def test_status_and_usage(api, monkeypatch):
     client, core, _ = api
+    mock_response(monkeypatch, b'{"account_pool_usage":{"primary":50,"secondary":80}}')
     core.record_tier("s", "priority", "default")
     status = client.get("/api/plugins/codex-lb/status").json()
     assert status["configured"] is True and status["mode"] == "read_only"
@@ -66,7 +72,7 @@ def test_redeem_refused_read_only(api):
     resp = client.post("/api/plugins/codex-lb/reset-credits/redeem", json={"account_id": "a", "redeem_id": "r"})
     assert resp.status_code == 403
     credits = client.get("/api/plugins/codex-lb/reset-credits").json()
-    assert credits["can_redeem"] is False and credits["credits"][0]["account"] == "so…@x.com"
+    assert credits["can_redeem"] is False and credits["credits"][0]["account"] == "so…@account.test"
 
 
 def test_upstream_error_maps_to_502(api, monkeypatch):
@@ -137,7 +143,7 @@ def test_redeem_returns_and_records_public_fields(api, monkeypatch):
         "email": "alice@sample.test",
         "secret": "x",
         "message": "alice@sample.test",
-        "code": {"value": "x"},
+        "nested": {"value": "x"},
         "status": "private-value",
     }
     monkeypatch.setattr(core, "_request", lambda *args: result)
@@ -206,3 +212,146 @@ def test_history_projects_existing_success_details(api):
     core.log_redeem("account", True, "{")
     history = client.get("/api/plugins/codex-lb/reset-credits").json()["history"]
     assert [json.loads(row["detail"]) for row in history] == [{}, public]
+
+
+def mock_response(monkeypatch, body):
+    monkeypatch.setattr("urllib.request.OpenerDirector.open", Mock(return_value=io.BytesIO(body)))
+
+
+def post_redeem(client, redeem_id="r"):
+    return client.post("/api/plugins/codex-lb/reset-credits/redeem", json={"account_id": "a", "redeem_id": redeem_id})
+
+
+@pytest.mark.parametrize("result", [{"ok": True}, {"redeemed": True}, {"code": "reset"}])
+def test_redeem_reports_audit_warning(api, monkeypatch, result):
+    client, core, cfg = api
+    cfg["mode"] = "read_write"
+    post = Mock(return_value=result)
+    monkeypatch.setattr(core, "_request", post)
+    monkeypatch.setattr(core, "log_redeem", Mock(side_effect=sqlite3.OperationalError()))
+    response = post_redeem(client)
+    assert response.status_code == 200
+    assert response.json() == {
+        "account": "so…@account.test",
+        "result": result,
+        "audit_logged": False,
+        "audit_warning": "Reset credit redeemed upstream, but local audit logging failed",
+    }
+    post.assert_called_once_with("POST", "/reset-credit", {"account_id": "a", "redeem_id": "r"})
+
+
+@pytest.mark.parametrize(
+    "result",
+    [None, False, [], {}, {"ok": False}, {"ok": False, "code": "ok"}, {"code": "no_credit"},
+     {"ok": True, "code": {"value": "x"}}],
+)
+def test_redeem_requires_upstream_confirmation(api, monkeypatch, result):
+    client, core, cfg = api
+    cfg["mode"] = "read_write"
+    mock_response(monkeypatch, json.dumps(result).encode())
+    assert post_redeem(client).status_code == 502
+    assert [entry["ok"] for entry in core.redeem_history()] == [False]
+
+
+@pytest.mark.parametrize("status", [400, 401, 403, 404, 409, 500, 503, 504])
+def test_redeem_preserves_upstream_http_error(api, monkeypatch, status):
+    client, core, cfg = api
+    cfg["mode"] = "read_write"
+    error = urllib.error.HTTPError("http://lb.test/v1/reset-credit", status, "unavailable", {}, None)
+    monkeypatch.setattr("urllib.request.OpenerDirector.open", Mock(side_effect=error))
+    audit = Mock(side_effect=OSError())
+    monkeypatch.setattr(core, "log_redeem", audit)
+    response = post_redeem(client)
+    assert response.status_code == 502
+    detail = response.json()["detail"]
+    assert f"HTTP {status}" in detail
+    audit.assert_called_once_with("so…@account.test", False, detail)
+
+
+def test_missing_credit(api):
+    client, _, cfg = api
+    cfg["mode"] = "read_write"
+    assert post_redeem(client, "missing").status_code == 404
+
+
+@pytest.mark.parametrize("missing", ["base_urls", "api_key"])
+def test_usage_requires_configuration(api, monkeypatch, missing):
+    client, core, cfg = api
+    if missing == "base_urls":
+        cfg["base_urls"] = []
+    else:
+        monkeypatch.setattr(core, "api_key", lambda: "")
+    assert client.get("/api/plugins/codex-lb/usage").status_code == 503
+
+
+@pytest.mark.parametrize("error", [TimeoutError(), urllib.error.URLError(TimeoutError())])
+def test_usage_timeout(api, monkeypatch, error):
+    client, _, _ = api
+    monkeypatch.setattr("urllib.request.OpenerDirector.open", Mock(side_effect=error))
+    assert client.get("/api/plugins/codex-lb/usage").status_code == 504
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        b'{"account_pool_usage":[]}',
+        b'{"limits":42}',
+        b'{"limits":"none"}',
+        b'{"upstream_limits":"none"}',
+        b'{"total_cost_usd":NaN}',
+        b'{"total_cost_usd":Infinity}',
+        b'{"total_cost_usd":-Infinity}',
+        b'{"total_cost_usd":1e400}',
+    ],
+)
+def test_usage_requires_expected_upstream_shape(api, monkeypatch, body):
+    client, _, _ = api
+    mock_response(monkeypatch, body)
+    assert client.get("/api/plugins/codex-lb/usage").status_code == 502
+
+
+@pytest.mark.parametrize(
+    ("route", "reader", "error"),
+    [
+        ("status", "settings", FileNotFoundError()),
+        ("status", "tier_summary", sqlite3.OperationalError()),
+        ("status", "api_key", OSError()),
+        ("usage", "api_key", FileNotFoundError()),
+        ("reset-credits", "mode", FileNotFoundError()),
+        ("reset-credits/redeem", "mode", sqlite3.OperationalError()),
+    ],
+)
+def test_routes_report_local_state_unavailable(api, monkeypatch, route, reader, error):
+    client, core, _ = api
+    monkeypatch.setattr(core, reader, Mock(side_effect=error))
+    response = post_redeem(client) if route.endswith("/redeem") else client.get(f"/api/plugins/codex-lb/{route}")
+    assert response.status_code == 503
+    assert response.json()["detail"]
+
+
+def test_reset_credits_preserves_list_when_history_is_unavailable(api, monkeypatch):
+    client, core, _ = api
+    monkeypatch.setattr(core, "redeem_history", Mock(side_effect=sqlite3.OperationalError()))
+    response = client.get("/api/plugins/codex-lb/reset-credits")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["credits"] == core.reset_credits()
+    assert body["can_redeem"] is False
+    assert body["history"] == [] and body["history_warning"]
+
+
+@pytest.mark.parametrize(
+    ("limits", "expected"),
+    [
+        ({"upstream_limits": [{"max_value": 1}], "limits": [{"max_value": 2}]}, [{"max_value": 1}]),
+        ({"upstream_limits": [], "limits": [{"max_value": 2}]}, [{"max_value": 2}]),
+        ({"upstream_limits": None}, []),
+    ],
+)
+def test_usage_preserves_limit_precedence(api, monkeypatch, limits, expected):
+    client, _, _ = api
+    mock_response(monkeypatch, json.dumps({"account_pool_usage": None, **limits}).encode())
+    response = client.get("/api/plugins/codex-lb/usage")
+    assert response.status_code == 200
+    assert response.json()["limits"] == expected
+    assert response.json()["pool_remaining_percent"] == {"primary": None, "secondary": None}

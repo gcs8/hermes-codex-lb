@@ -22,7 +22,7 @@ import urllib.parse
 import urllib.request
 from collections.abc import Mapping
 from contextlib import contextmanager
-from typing import Any
+from typing import Any, Literal
 
 log = logging.getLogger(__name__)
 
@@ -320,9 +320,24 @@ def redeem_history(limit: int = 20) -> list[dict[str, Any]]:
 
 
 class CodexLbError(RuntimeError):
-    def __init__(self, message: str, status: int = 0) -> None:
+    """An error from the plugin or a status returned by the upstream server."""
+
+    def __init__(self, message: str, status: int = 502, *, source: Literal["local", "upstream"] = "upstream") -> None:
         super().__init__(message)
         self.status = status
+        self.source = source
+
+
+class CodexLbTimeout(CodexLbError):
+    def __init__(self) -> None:
+        super().__init__("Upstream request timed out", 504)
+
+
+def _finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("non-finite JSON number")
+    return value
 
 
 class _RejectRedirects(urllib.request.HTTPRedirectHandler, urllib.request.HTTPErrorProcessor):
@@ -348,10 +363,12 @@ _HTTP_OPENER.add_handler(_RejectRedirects())
 def _request(method: str, path: str, body: dict | None = None) -> Any:
     urls = base_urls()
     if not urls:
-        raise CodexLbError("No codex-lb base URL configured (plugins.entries.codex-lb.settings.base_urls)")
+        raise CodexLbError(
+            "No codex-lb base URL configured (plugins.entries.codex-lb.settings.base_urls)", 503, source="local"
+        )
     key = api_key()
     if not key:
-        raise CodexLbError(f"No API key: set {SECRET_NAME} in the plugin's settings")
+        raise CodexLbError(f"No API key: set {SECRET_NAME} in the plugin's settings", 503, source="local")
     data = json.dumps(body).encode() if body is not None else None
     try:
         req = urllib.request.Request(  # noqa: S310 - base_urls selects HTTP(S) and the opener handles only HTTP(S)
@@ -368,13 +385,22 @@ def _request(method: str, path: str, body: dict | None = None) -> Any:
             raw = resp.read(_MAX_BODY + 1)
             if len(raw) > _MAX_BODY:
                 raise CodexLbError("codex-lb response too large")
-            return json.loads(raw or b"null")
+            try:
+                return json.loads(raw or b"null", parse_constant=_finite_float, parse_float=_finite_float)
+            except ValueError:
+                raise CodexLbError(f"Invalid upstream response for {path}") from None
     except urllib.error.HTTPError as exc:
         try:
             raise CodexLbError(f"codex-lb answered HTTP {exc.code} for {path}", exc.code) from None
         finally:
             exc.close()
-    except (urllib.error.URLError, TimeoutError, OSError, ValueError, http.client.HTTPException) as exc:
+    except TimeoutError:
+        raise CodexLbTimeout() from None
+    except urllib.error.URLError as exc:
+        if isinstance(exc.reason, TimeoutError):
+            raise CodexLbTimeout() from None
+        raise CodexLbError("codex-lb unreachable: URLError") from None
+    except (OSError, ValueError, http.client.HTTPException) as exc:
         raise CodexLbError(f"codex-lb unreachable: {type(exc).__name__}") from None
 
 
@@ -416,11 +442,18 @@ def usage() -> dict[str, Any]:
     if not isinstance(raw, Mapping):
         raise CodexLbError("unexpected /v1/usage response")
     pool = raw.get("account_pool_usage")
-    pool = pool if isinstance(pool, Mapping) else {}
-    entries = raw.get("upstream_limits") or raw.get("limits")
-    limits = []
-    if isinstance(entries, list):
-        limits = [limit for entry in entries if isinstance(entry, Mapping) and (limit := _usage_limit(entry))]
+    if pool is None:
+        pool = {}
+    if not isinstance(pool, Mapping):
+        raise CodexLbError("unexpected account_pool_usage in /v1/usage response")
+    entries = raw.get("upstream_limits")
+    if entries is None or entries == []:
+        entries = raw.get("limits")
+    if entries is None:
+        entries = []
+    if not isinstance(entries, list):
+        raise CodexLbError("unexpected limits in /v1/usage response")
+    limits = [limit for entry in entries if isinstance(entry, Mapping) and (limit := _usage_limit(entry))]
     return {
         "requests": _number(raw.get("request_count")),
         "total_tokens": _number(raw.get("total_tokens")),
@@ -489,7 +522,7 @@ def _claim_credit(account_id: str, redeem_id: str):
     key = (get_hermes_home().resolve(), account_id, redeem_id)
     with _redeem_lock:
         if key in _in_flight:
-            raise CodexLbError("That reset credit is already being redeemed", 409)
+            raise CodexLbError("That reset credit is already being redeemed", 409, source="local")
         _in_flight.add(key)
     try:
         yield
@@ -500,27 +533,47 @@ def _claim_credit(account_id: str, redeem_id: str):
 
 def _require_write_mode() -> None:
     if mode() != "read_write":
-        raise CodexLbError("Redeeming reset credits needs mode: read_write", 403)
+        raise CodexLbError("Redeeming reset credits needs mode: read_write", 403, source="local")
+
+
+def _redemption_confirmed(result: Any) -> bool:
+    if not isinstance(result, Mapping):
+        return False
+    flags = [result[key] is True for key in ("ok", "redeemed") if key in result]
+    if "code" in result:
+        flags.append(result["code"] in ("reset", "ok"))
+    return bool(flags) and all(flags)
 
 
 def redeem(account_id: str, redeem_id: str) -> dict[str, Any]:
     """Spend one available reset credit in the active profile."""
     account_id, redeem_id = _credit_id(account_id), _credit_id(redeem_id)
     if not account_id or not redeem_id:
-        raise CodexLbError("A bounded account ID and redeem ID are required", 400)
+        raise CodexLbError("A bounded account ID and redeem ID are required", 400, source="local")
     _require_write_mode()
     with _claim_credit(account_id, redeem_id):
         match = next(
             (c for c in reset_credits() if c["account_id"] == account_id and c["redeem_id"] == redeem_id), None
         )
         if match is None:
-            raise CodexLbError("That reset credit is not available any more", 404)
+            raise CodexLbError("That reset credit is not available any more", 404, source="local")
         _require_write_mode()
         try:
             raw = _request("POST", "/reset-credit", {"account_id": account_id, "redeem_id": redeem_id})
+            if not _redemption_confirmed(raw):
+                raise CodexLbError("Upstream response did not confirm reset credit redemption")
         except CodexLbError as exc:
-            log_redeem(match["account"], False, str(exc))
+            try:
+                log_redeem(match["account"], False, str(exc))
+            except Exception:
+                log.warning("Could not log the unsuccessful redemption attempt")
             raise
         result = _redeem_result(raw)
-        log_redeem(match["account"], True, json.dumps(result))
-        return {"account": match["account"], "result": result}
+        response = {"account": match["account"], "result": result}
+        try:
+            log_redeem(match["account"], True, json.dumps(result))
+        except Exception:
+            warning = "Reset credit redeemed upstream, but local audit logging failed"
+            log.warning(warning)
+            return {**response, "audit_logged": False, "audit_warning": warning}
+        return {**response, "audit_logged": True}
