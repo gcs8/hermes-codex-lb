@@ -3,7 +3,7 @@
 A [Hermes Agent](https://github.com/NousResearch/hermes-agent) plugin for people who route
 Hermes through a [codex-lb](https://github.com/Soju06/codex-lb) gateway.
 
-**Status: v0.1.0, pre-release.** Tested against Hermes 0.22.0 with Hermes's fake Responses
+**Status: v0.1.1, pre-release.** Tested against Hermes 0.22.0 with Hermes's fake Responses
 server; not yet run against a live codex-lb.
 
 ## What it does

@@ -1,5 +1,5 @@
 name: codex-lb
-version: 0.1.0
+version: 0.1.1
 manifest_version: 2
 api_version: 1
 description: "codex-lb gateway in Hermes: per-session fast tier (/lbfast), requested vs served tier tracking, pool usage and banked reset credits in the desktop app."
