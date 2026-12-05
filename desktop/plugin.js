@@ -299,7 +299,7 @@ function CreditsSection({ canRedeem, enabled = true }) {
   isPendingRef.current = Boolean(redeem.isPending)
   const isRedeemBusy = () => isPendingRef.current || inFlightRef.current
 
-  const allowRedeem = Boolean(canRedeem) && credits.data?.can_redeem !== false
+  const allowRedeem = Boolean(enabled) && Boolean(canRedeem) && credits.data?.can_redeem !== false
   const list = Array.isArray(credits.data?.credits)
     ? credits.data.credits.filter(item => item && typeof item === 'object')
     : []

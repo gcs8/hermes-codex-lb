@@ -22,6 +22,7 @@ function createHarness() {
   const invalidations = []
   const restCalls = []
   const queryMap = new Map()
+  const queryOptsMap = new Map()
   const stateMap = new Map()
   const refMap = new Map()
   const effectDepsMap = new Map()
@@ -119,6 +120,7 @@ function createHarness() {
 
   function useQuery(opts) {
     const key = opts.queryKey.join(':')
+    queryOptsMap.set(key, opts)
     const found = queryMap.get(key)
     if (found) return found
     return {
@@ -316,6 +318,7 @@ function createHarness() {
     invalidations,
     restCalls,
     setQuery,
+    getQueryOpts: key => queryOptsMap.get(key.join(':')),
     resetState,
     setRestImpl: fn => { restImpl = fn },
     setInvalidateImpl: fn => { invalidateImpl = fn },
@@ -1103,4 +1106,49 @@ test('CreditsSection ignores stale onClose callbacks when a newer credit dialog 
   } finally {
     Date.now = originalNow
   }
+})
+
+test('CreditsSection closes dialog and disables redemption when /status returns 404 with cached read_write data', async () => {
+  const h = createHarness()
+  const { renderPage } = await h.loadPlugin()
+  const futureIso = new Date(Date.now() + 3600_000).toISOString()
+  const credit = { account_id: 'acc-1', redeem_id: 'red-1', account: 'al…@example.test', expires_at: futureIso }
+
+  h.setQuery(['codex-lb', 'status'], { data: { configured: true, mode: 'read_write', tiers: null }, isLoading: false, isError: false })
+  h.setQuery(['codex-lb', 'usage'], { data: { pool_remaining_percent: { primary: 50, secondary: 50 } }, isLoading: false, isError: false })
+  h.setQuery(['codex-lb', 'credits'], { data: { can_redeem: true, credits: [credit] }, isLoading: false, isError: false })
+
+  let tree = renderPage()
+  assert.equal(h.getQueryOpts(['codex-lb', 'credits']).enabled, true)
+  const redeemBtn = findAll(findSectionByTitle(tree, 'Banked reset credits'), n => n.type === Button)[0]
+  assert.ok(redeemBtn)
+  redeemBtn.props.onClick()
+  tree = renderPage()
+  assert.equal(findAll(tree, n => n.type === ConfirmDialog)[0].props.open, true)
+
+  // /status fails with HTTP 404 while retaining cached configured: true, mode: 'read_write'
+  const notFoundError = Object.assign(new Error('HTTP 404: No such API endpoint'), { status: 404 })
+  h.setQuery(['codex-lb', 'status'], {
+    data: { configured: true, mode: 'read_write', tiers: null },
+    isLoading: false,
+    isError: true,
+    error: notFoundError
+  })
+  tree = renderPage()
+  assert.equal(h.getQueryOpts(['codex-lb', 'credits']).enabled, false, '404 status must disable credits query')
+
+  const section = findSectionByTitle(tree, 'Banked reset credits')
+  assert.equal(findAll(section, n => n.type === Button).length, 0, '404 status must disable/hide Redeem buttons despite cached read_write data')
+
+  const dialog = findAll(tree, n => n.type === ConfirmDialog)[0]
+  assert.equal(dialog.props.open, false, 'dialog must close immediately when /status returns 404')
+  await dialog.props.onConfirm()
+  assert.equal(h.restCalls.length, 0, 'onConfirm must send zero POSTs when /status returns 404')
+
+  // Recovering from 404 must not reopen the cleared confirmation dialog
+  h.setQuery(['codex-lb', 'status'], { data: { configured: true, mode: 'read_write', tiers: null }, isLoading: false, isError: false })
+  tree = renderPage()
+  assert.equal(h.getQueryOpts(['codex-lb', 'credits']).enabled, true)
+  assert.equal(findAll(tree, n => n.type === ConfirmDialog)[0].props.open, false, 'recovering from 404 must not reopen cleared dialog')
+  assert.equal(findAll(findSectionByTitle(tree, 'Banked reset credits'), n => n.type === Button).length, 1)
 })
