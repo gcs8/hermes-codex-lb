@@ -125,6 +125,22 @@ test('backend failure is not described as missing configuration', async () => {
   assert.equal(h.queried.find(q => q.queryKey[1] === 'usage').enabled, false)
 })
 
+test('backend errors extract FastAPI string details and preserve other messages', async () => {
+  for (const [message, expected] of [
+    ['502: {"detail":"codex-lb answered HTTP 502 for /usage"}', '502 — codex-lb answered HTTP 502 for /usage'],
+    ['404: {"detail": "No such API endpoint"}', '404 — No such API endpoint'],
+    ['502: Bad gateway', '502: Bad gateway'],
+    ['502: {"detail":', '502: {"detail":'],
+    ['422: {"detail":[{"msg":"invalid"}]}', '422: {"detail":[{"msg":"invalid"}]}'],
+    ['502: {"message":"unknown"}', '502: {"message":"unknown"}'],
+    ['502: null', '502: null']
+  ]) {
+    const h = await harness({ status: { isError: true, error: new Error(message) } })
+    const [empty] = nodes(h.render('page'), n => n.type === 'EmptyState')
+    assert.equal(empty.props.description, expected)
+  }
+})
+
 test('unconfigured state stays separate and the chip stays hidden', async () => {
   const h = await harness({ status: { data: { configured: false } } })
   assert.equal(nodes(h.render('page'), n => n.type === 'EmptyState')[0].props.title, 'codex-lb is not set up')

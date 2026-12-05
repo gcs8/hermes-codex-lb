@@ -40,10 +40,18 @@ function worstRemaining(pool) {
 }
 
 function errorText(err) {
-  if (err && typeof err === 'object' && 'message' in err && err.message) {
-    return String(err.message)
+  const message = String(err?.message || err || 'Unknown error')
+  const match = /^(\d{3}):\s*(\{[\s\S]*)$/.exec(message)
+  if (match) {
+    const [, code, body] = match
+    try {
+      const { detail } = JSON.parse(body)
+      if (typeof detail === 'string') return `${code} — ${detail}`
+    } catch {
+      // Keep the original message if the response body isn't valid JSON.
+    }
   }
-  return err ? String(err) : 'Unknown error'
+  return message
 }
 
 function parseExpiryMs(value) {
@@ -98,7 +106,7 @@ function describeExpiry(value, nowMs = Date.now()) {
   const expired = ms <= nowMs
   const rel = relativeTime(ms, nowMs)
   const label = expired ? `expired ${rel}` : `expires ${rel}`
-  return { ms, expired, label, detail: `${label}, ${new Date(ms).toLocaleString()}` }
+  return { ms, expired, label, detail: `${label} · ${new Date(ms).toLocaleString()}` }
 }
 
 function redeemDescription(credit, nowMs = Date.now()) {
@@ -167,13 +175,16 @@ function Section({ title, children }) {
   })
 }
 
-function Row({ label, value, tone }) {
+function Row({ label, value, tone, dotSlot = false }) {
+  const dot = tone
+    ? jsx(StatusDot, { tone, className: 'shrink-0' })
+    : dotSlot ? jsx('span', { className: 'size-1.5 shrink-0', 'aria-hidden': true }) : null
   return jsxs('div', {
     className: 'flex items-center justify-between gap-4 text-sm',
     children: [
       jsxs('span', {
         className: 'flex items-center gap-2 text-(--ui-text-tertiary)',
-        children: [tone ? jsx(StatusDot, { tone }) : null, label]
+        children: [dot, label]
       }),
       jsx('span', { className: 'tabular-nums', children: value })
     ]
@@ -242,7 +253,7 @@ function TierSection({ tiers }) {
     children: jsxs('div', {
       className: 'flex flex-col gap-1.5',
       children: [
-        jsx(Row, { label: 'Priority requested', value: num(tiers.priority_requested) }),
+        jsx(Row, { label: 'Priority requested', value: num(tiers.priority_requested), dotSlot: true }),
         jsx(Row, {
           label: 'Reported priority',
           value: num(tiers.priority_reported),
@@ -257,7 +268,8 @@ function TierSection({ tiers }) {
         last
           ? jsx(Row, {
               label: 'Last request',
-              value: `asked ${last.requested}, reported ${tierLabel(last.served)}`
+              value: `asked ${last.requested}, reported ${tierLabel(last.served)}`,
+              dotSlot: true
             })
           : null
       ]
@@ -372,9 +384,9 @@ function CreditsSection({ canRedeem, enabled = true }) {
                       })
                     : jsx(Tip, {
                         label: enabled
-                          ? 'Set Access mode to read_write in Settings → Plugins → codex-lb'
+                          ? 'Set mode: read_write in plugin settings to redeem'
                           : 'Backend status is unavailable; redeeming is disabled',
-                        children: jsx(Badge, { variant: 'muted', children: 'read-only' })
+                        children: jsx(Badge, { variant: 'muted', children: enabled ? 'read-only' : 'unavailable' })
                       })
                 ]
               }, rowKey)
@@ -411,6 +423,17 @@ function CreditsSection({ canRedeem, enabled = true }) {
   })
 }
 
+function PageLayout({ children }) {
+  return jsx('div', {
+    className: 'h-full overflow-auto p-4',
+    children: jsx('div', {
+      className: 'mx-auto flex flex-col gap-3',
+      style: { maxWidth: '64rem', width: '100%' },
+      children
+    })
+  })
+}
+
 function CodexLbPage() {
   const client = useQueryClient()
   const status = useStatus()
@@ -430,27 +453,39 @@ function CodexLbPage() {
   }
 
   if (status.isLoading && !status.data) {
-    return jsx('div', { className: 'p-6 text-sm text-(--ui-text-tertiary)', children: 'Loading…' })
+    return jsx(PageLayout, {
+      children: jsx('p', { className: 'text-sm text-(--ui-text-tertiary)', children: 'Loading…' })
+    })
   }
 
+  const readWrite = status.data?.mode === 'read_write'
+  const mode = readWrite ? 'read/write' : 'read-only'
+  const modeBadge = configured ? `${mode}${status.isError ? ' · stale' : ''}` : 'unavailable'
+  const header = jsxs('header', {
+    className: 'flex items-center justify-between',
+    children: [
+      jsx('h2', { className: 'text-base font-semibold', children: 'Codex-LB' }),
+      jsxs('div', {
+        className: 'flex items-center gap-2',
+        children: [
+          jsx(Badge, { variant: 'outline', children: modeBadge }),
+          jsx(Button, {
+            size: 'sm',
+            variant: 'ghost',
+            disabled: isRefreshing,
+            'aria-busy': isRefreshing,
+            onClick: handleRefresh,
+            children: isRefreshing ? 'Refreshing…' : 'Refresh'
+          })
+        ]
+      })
+    ]
+  })
+
   if (status.isError && !status.data) {
-    return jsxs('div', {
-      className: 'flex h-full flex-col gap-3 overflow-auto p-4',
+    return jsxs(PageLayout, {
       children: [
-        jsxs('header', {
-          className: 'flex items-center justify-between',
-          children: [
-            jsx('h2', { className: 'text-base font-semibold', children: 'Codex-LB' }),
-            jsx(Button, {
-              size: 'sm',
-              variant: 'ghost',
-              disabled: isRefreshing,
-              'aria-busy': isRefreshing,
-              onClick: handleRefresh,
-              children: isRefreshing ? 'Refreshing…' : 'Refresh'
-            })
-          ]
-        }),
+        header,
         jsx('div', {
           role: 'alert',
           className: 'p-2',
@@ -464,8 +499,7 @@ function CodexLbPage() {
   }
 
   if (!status.data?.configured) {
-    return jsxs('div', {
-      className: 'flex flex-col gap-3 p-6',
+    return jsxs(PageLayout, {
       children: [
         status.isError
           ? jsx('p', {
@@ -482,29 +516,9 @@ function CodexLbPage() {
     })
   }
 
-  return jsxs('div', {
-    className: 'flex h-full flex-col gap-3 overflow-auto p-4',
+  return jsxs(PageLayout, {
     children: [
-      jsxs('header', {
-        className: 'flex items-center justify-between',
-        children: [
-          jsx('h2', { className: 'text-base font-semibold', children: 'Codex-LB' }),
-          jsxs('div', {
-            className: 'flex items-center gap-2',
-            children: [
-              jsx(Badge, { variant: 'outline', children: status.data.mode === 'read_write' ? 'read/write' : 'read-only' }),
-              jsx(Button, {
-                size: 'sm',
-                variant: 'ghost',
-                disabled: isRefreshing,
-                'aria-busy': isRefreshing,
-                onClick: handleRefresh,
-                children: isRefreshing ? 'Refreshing…' : 'Refresh'
-              })
-            ]
-          })
-        ]
-      }),
+      header,
       status.isError
         ? jsx('p', {
             role: 'alert',
@@ -522,16 +536,17 @@ function CodexLbPage() {
           })
         : null,
       jsxs('div', {
-        className: 'grid gap-3 md:grid-cols-2',
+        className: 'grid gap-3',
+        style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(22rem, 1fr))', gap: '0.75rem' },
         children: [
           jsx(PoolSection, { usage: usage.data, loading: Boolean(usage.isLoading) }),
           jsx(TierSection, { tiers: status.data.tiers }),
           jsx(TotalsSection, { usage: usage.data, loading: Boolean(usage.isLoading) }),
-          jsx(CreditsSection, { canRedeem: status.data.mode === 'read_write', enabled: configured })
+          jsx(CreditsSection, { canRedeem: readWrite, enabled: configured })
         ]
       }),
       jsx('p', {
-        className: 'text-xs text-(--ui-text-quaternary)',
+        className: 'text-xs text-(--ui-text-tertiary)',
         children: 'Use /lbfast on|off|auto in a chat to pick the fast tier for that session.'
       })
     ]
