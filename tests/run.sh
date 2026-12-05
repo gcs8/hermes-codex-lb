@@ -23,20 +23,51 @@ tar -C "$HERE" --exclude=__pycache__ -cf - __init__.py lbcore.py plugin.yaml das
 cp "$HERE"/tests/test_*.py "$WORK/tests/"
 if [[ ! -v HERMES_SRC ]]; then
   SRC="$WORK/shim"
-  mkdir -p "$SRC/plugins"
-  touch "$SRC/plugins/__init__.py"
-  cat > "$SRC/plugins/plugin_storage.py" <<'PY'
+  mkdir -p "$SRC/plugins" "$SRC/gateway" "$SRC/hermes_cli"
+  touch "$SRC/plugins/__init__.py" "$SRC/gateway/__init__.py" "$SRC/hermes_cli/__init__.py"
+  cat > "$SRC/hermes_constants.py" <<'PY'
 import os
-import sqlite3
 from pathlib import Path
 
 
+def get_hermes_home():
+    return Path(os.environ["HERMES_HOME"])
+PY
+  cat > "$SRC/plugins/plugin_storage.py" <<'PY'
+import sqlite3
+
+from hermes_constants import get_hermes_home
+
+
 def plugin_db(name, filename):
-    directory = Path(os.environ["HERMES_HOME"]) / "plugin-data" / name
+    directory = get_hermes_home() / "plugin-data" / name
     directory.mkdir(parents=True, exist_ok=True)
     connection = sqlite3.connect(directory / filename, check_same_thread=False)
     connection.execute("PRAGMA journal_mode=WAL")
     return connection
+PY
+  cat > "$SRC/gateway/session_context.py" <<'PY'
+from contextlib import contextmanager
+from contextvars import ContextVar
+
+_session = ContextVar("HERMES_SESSION_ID", default="")
+
+
+def bound_session_env(name):
+    return _session.get() if name == _session.name else ""
+
+
+@contextmanager
+def scoped_current_session_id(session_id):
+    token = _session.set(session_id)
+    try:
+        yield
+    finally:
+        _session.reset(token)
+PY
+  cat > "$SRC/hermes_cli/plugin_command_dispatch.py" <<'PY'
+def invoke_plugin_command(handler, raw_args, *, session_id):
+    return handler(raw_args, session_id=session_id)
 PY
 fi
 

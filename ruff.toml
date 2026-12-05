@@ -1,5 +1,8 @@
-extend-exclude = ["docs/probes"]
 line-length = 120
 target-version = "py311"
 [lint]
-select = ["E", "F", "W", "B", "UP", "I"]
+select = ["E", "F", "W", "B", "UP", "I", "S"]
+
+[lint.per-file-ignores]
+"tests/**/*.py" = ["S101", "S105", "S106"]
+"docs/probes/**/*.py" = ["S101", "S105", "S106"]

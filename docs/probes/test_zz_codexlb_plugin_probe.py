@@ -13,7 +13,6 @@ import os
 import sys
 
 import pytest
-
 from tests.e2e.core.providers._openai_helpers import Home, oneshot, responses_provider_config
 from tests.e2e.core.providers._openai_tui import TuiGateway
 from tests.fakes.providers import openai_responses as fake
@@ -28,7 +27,7 @@ import json, os
 LOG = {log!r}
 
 def _w(rec):
-    with open(LOG, "a") as fh:
+    with open(LOG, "a", encoding="utf-8") as fh:
         fh.write(json.dumps(rec) + "\\n")
 
 def register(ctx):
@@ -80,21 +79,23 @@ def _home(tmp_path, base_url: str, *, isolation: bool) -> tuple[Home, object]:
     pdir = h.hermes_home / "plugins" / PLUGIN
     pdir.mkdir(parents=True, exist_ok=True)
     (pdir / "plugin.yaml").write_text(
-        f"name: {PLUGIN}\nversion: 0.0.1\ndescription: probe\nprovides_middleware: [llm_request, llm_execution]\nprovides_commands: [lbprobe]\n",
+        f"name: {PLUGIN}\nversion: 0.0.1\ndescription: probe\n"
+        "provides_middleware: [llm_request, llm_execution]\nprovides_commands: [lbprobe]\n",
         encoding="utf-8")
     (pdir / "__init__.py").write_text(_PLUGIN_SRC.format(log=str(log)), encoding="utf-8")
     return h, log
 
 
 def _records(log) -> list[dict]:
-    return [json.loads(x) for x in log.read_text().splitlines()] if log.exists() else []
+    return [json.loads(x) for x in log.read_text(encoding="utf-8").splitlines()] if log.exists() else []
 
 
 def _report(name, srv, log, extra=""):
     recs = _records(log)
     tiers = [b.get("service_tier") for b in srv.main_requests()]
     print(f"\n### {name}: wire service_tier={tiers} records={json.dumps(recs)} {extra}")
-    with open("" + os.environ.get("CODEXLB_PROBE_OUT", "/tmp/codexlb-probe-out.jsonl") + "", "a") as fh:
+    output = os.environ.get("CODEXLB_PROBE_OUT") or log.with_name("probe-out.jsonl")
+    with open(output, "a", encoding="utf-8") as fh:
         fh.write(json.dumps({"name": name, "wire": tiers, "records": recs, "extra": extra}) + "\n")
     return recs, tiers
 
@@ -122,14 +123,13 @@ def test_tui_gateway(tmp_path, isolation, slash):
             info["t1"] = gw.turn(sid, "hello")
             if slash:
                 info["cmd"] = gw.call("slash.exec", {"session_id": sid, "command": "/lbprobe x"})
-            # settle: poll until the parent reports idle (isolated turn.done can trail message.complete)
-            for _ in range(100):
-                st = gw.call("session.info", {"session_id": sid}) if False else None
-                break
             time.sleep(1.5)
             r2 = gw.call("prompt.submit", {"session_id": sid, "text": "again"})
             info["submit2"] = r2
-            gw.wait_event(lambda e: e.get("type") == "message.complete" and e.get("session_id") == sid and "TUI-TWO" in json.dumps(e), 90)
+            gw.wait_event(
+                lambda e: e.get("type") == "message.complete" and e.get("session_id") == sid
+                and "TUI-TWO" in json.dumps(e), 90
+            )
             info["t2"] = "ok"
         except Exception as exc:
             info["error"] = str(exc)[:600]

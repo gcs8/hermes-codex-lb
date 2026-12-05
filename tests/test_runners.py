@@ -63,7 +63,7 @@ def test_storage():
     assert SOURCE == "checkout"
 """
     (tests / "test_selected.py").write_text(probe)
-    result = subprocess.run(
+    result = subprocess.run(  # noqa: S603 - repository test runner with fixed arguments
         [tests / "run.sh", "tests/test_selected.py", "-v"],
         cwd=tmp_path,
         env=env,
@@ -78,7 +78,7 @@ def test_storage():
 def test_e2e_requires_valid_checkout(tmp_path):
     checkout = tmp_path / "checkout"
     checkout.mkdir()
-    result = subprocess.run(
+    result = subprocess.run(  # noqa: S603 - repository test runner with fixed arguments
         [REPO / "tests/e2e/run.sh"],
         cwd=tmp_path,
         env={"PATH": os.environ["PATH"], "HERMES_SRC": "checkout"},
@@ -103,7 +103,7 @@ def test_e2e_relative_checkout_cleanup(tmp_path, exit_code):
         f"exit {exit_code}\n"
     )
     runner.chmod(0o755)
-    result = subprocess.run(
+    result = subprocess.run(  # noqa: S603 - repository test runner with fixed arguments
         [REPO / "tests/e2e/run.sh", "-v"],
         cwd=tmp_path,
         env={
@@ -128,7 +128,7 @@ def test_e2e_preserves_existing_staged_files(tmp_path):
     existing = tmp_path / PROVIDERS / "codex_lb_plugin_src/existing"
     existing.parent.mkdir(parents=True)
     existing.touch()
-    result = subprocess.run(
+    result = subprocess.run(  # noqa: S603 - repository test runner with fixed arguments
         [REPO / "tests/e2e/run.sh"],
         cwd=tmp_path,
         env={"PATH": os.environ["PATH"], "HERMES_SRC": "."},
@@ -145,7 +145,7 @@ def test_e2e_respects_active_checkout_lock(tmp_path):
     checkout_fd = os.open(tmp_path, os.O_RDONLY)
     try:
         fcntl.flock(checkout_fd, fcntl.LOCK_EX)
-        result = subprocess.run(
+        result = subprocess.run(  # noqa: S603 - repository test runner with fixed arguments
             [REPO / "tests/e2e/run.sh"],
             cwd=tmp_path,
             env={"PATH": os.environ["PATH"], "HERMES_SRC": "."},
