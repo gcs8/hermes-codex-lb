@@ -1,6 +1,6 @@
-"""Unit tests for the codex-lb plugin. Run from a Hermes checkout's test env:
+"""Run standalone with tests/run.sh [pytest args], or use a Hermes checkout:
 
-HERMES_PYTHON=<hermes>/.venv/bin/python tests/run.sh
+HERMES_SRC=/path/to/hermes-agent tests/run.sh [pytest args]
 """
 
 from __future__ import annotations
