@@ -61,7 +61,7 @@ function createHarness() {
       return diffMin > 0 ? `in ${diffMin} min` : `${Math.abs(diffMin)} min ago`
     }
     const diffHr = Math.round(diffMin / 60)
-    return diffHr > 0 ? `in ${diffHr} hr` : `${Math.abs(diffHr)} hr ago`
+    return diffHr > 0 ? `in ${diffHr} hr.` : `${Math.abs(diffHr)} hr. ago`
   }
 
   const host = {
@@ -353,6 +353,66 @@ function findSectionByTitle(tree, title) {
   return findAll(tree, n => n.type === 'section' && textContent(n.props.children[0]) === title)[0]
 }
 
+function assertHeaderBadge(tree, expected) {
+  const [header] = findAll(tree, n => n.type === 'header')
+  const badges = findAll(header, n => n.type === Badge)
+  assert.equal(badges.length, 1)
+  assert.equal(badges[0].props.variant, 'outline')
+  assert.equal(textContent(badges[0]), expected)
+}
+
+test('CodexLbPage bounds each view inside the full-height scroll container', async () => {
+  const h = createHarness()
+  const { renderPage } = await h.loadPlugin()
+  for (const status of [
+    { data: { configured: true, mode: 'read_only' } },
+    { data: { configured: false } },
+    { isError: true, error: new Error('backend unreachable') }
+  ]) {
+    h.setQuery(['codex-lb', 'status'], status)
+    const tree = renderPage()
+    assert.match(tree.props.className, /\bh-full\b/)
+    assert.match(tree.props.className, /\boverflow-auto\b/)
+    assert.equal(tree.props.style?.maxWidth, undefined)
+    const content = tree.props.children
+    assert.deepEqual({ ...content.props.style }, { maxWidth: '64rem', width: '100%' })
+    if (status.data?.configured) {
+      const [grid] = findAll(content, n => n.props.style?.display === 'grid')
+      assert.equal(grid.props.className, 'grid gap-3')
+      assert.equal(grid.props.style.gridTemplateColumns, 'repeat(auto-fit, minmax(22rem, 1fr))')
+      assert.equal(grid.props.style.gap, '0.75rem')
+      assert.ok(findSectionByTitle(grid, 'Pool remaining'))
+      assert.ok(findSectionByTitle(grid, 'Totals (this API key)'))
+      const [hint] = findAll(content, n => n.type === 'p' && textContent(n).startsWith('Use /lbfast'))
+      assert.equal(hint.props.className, 'text-xs text-(--ui-text-tertiary)')
+    }
+  }
+})
+
+test('TierSection reserves the same dot space for each row label', async () => {
+  const h = createHarness()
+  const { renderPage } = await h.loadPlugin()
+  h.setQuery(['codex-lb', 'status'], { data: { configured: true, tiers: {
+    priority_requested: 2,
+    priority_reported: 1,
+    last: { requested: 'priority', served: 'priority' }
+  } } })
+
+  const section = findSectionByTitle(renderPage(), 'Fast tier (requested vs reported)')
+  for (const label of ['Priority requested', 'Reported priority', 'Last request']) {
+    const [rowLabel] = findAll(section, n => n.type === 'span' && textContent(n) === label)
+    const [slot] = rowLabel.props.children
+    if (label === 'Reported priority') {
+      assert.equal(slot.type, StatusDot)
+      assert.equal(slot.props.tone, 'good')
+    } else {
+      assert.equal(slot.type, 'span')
+      assert.equal(slot.props['aria-hidden'], true)
+      assert.equal(slot.props.className, 'size-1.5 shrink-0')
+    }
+  }
+})
+
 test('ConfirmDialog keeps a stable key outside the credit list across list length changes', async () => {
   const h = createHarness()
   const { renderPage } = await h.loadPlugin()
@@ -551,7 +611,7 @@ test('CreditsSection guards pending state, notifies on error/audit_warning, inva
   assert.match(textContent(listContainer.props.children[0]), /expires in 2 hr/)
   assert.match(textContent(listContainer.props.children[1]), /expires in 3 hr/)
   assert.match(textContent(listContainer.props.children[2]), /expires in 4 hr/)
-  assert.match(textContent(listContainer.props.children[3]), /expired 1 hr ago/)
+  assert.match(textContent(listContainer.props.children[3]), /expired 1 hr\. ago/)
   assert.doesNotMatch(textContent(listContainer.props.children[3]), /expires .* ago/)
   assert.match(textContent(listContainer.props.children[4]), /expiry unknown/)
 
@@ -575,7 +635,7 @@ test('CreditsSection guards pending state, notifies on error/audit_warning, inva
   dialog = findAll(tree, n => n.type === ConfirmDialog)[0]
   assert.equal(dialog.props.open, true)
   assert.match(dialog.props.description, /al…@example\.test/)
-  assert.match(dialog.props.description, /expires in 2 hr/)
+  assert.ok(dialog.props.description.includes(`expires in 2 hr. · ${new Date(futureIso).toLocaleString()}`))
   assert.match(dialog.props.description, /can't be undone/i)
 
   // While redeem.isPending is true: all Redeem buttons disabled, onClose and onConfirm blocked
@@ -792,6 +852,7 @@ test('CodexLbPage surfaces status/usage/credits errors with role="alert" and loa
   assert.equal(unavailable.length, 1)
   assert.equal(unavailable[0].props.title, 'codex-lb plugin backend unavailable')
   assert.match(unavailable[0].props.description, /backend unreachable/)
+  assertHeaderBadge(tree, 'unavailable')
   assert.ok(findAll(tree, n => n.type === Button && textContent(n) === 'Refresh').length === 1)
 
   // Cached status.data + status.isError + usage.isError + credits.isError -> all three render role="alert"
@@ -808,7 +869,7 @@ test('CodexLbPage surfaces status/usage/credits errors with role="alert" and loa
     error: new Error('usage stale')
   })
   h.setQuery(['codex-lb', 'credits'], {
-    data: undefined,
+    data: { credits: [{ account: 'al…@example.test' }], can_redeem: true },
     isLoading: false,
     isError: true,
     error: new Error('credits failed')
@@ -816,9 +877,12 @@ test('CodexLbPage surfaces status/usage/credits errors with role="alert" and loa
   tree = renderPage()
   alerts = findAll(tree, n => n.props?.role === 'alert')
   assert.equal(alerts.length, 3)
+  assertHeaderBadge(tree, 'read-only · stale')
   assert.match(textContent(alerts[0]), /status stale/)
   assert.match(textContent(alerts[1]), /usage stale/)
   assert.match(textContent(alerts[2]), /credits failed/)
+  const [creditBadge] = findAll(findSectionByTitle(tree, 'Banked reset credits'), n => n.type === Badge)
+  assert.equal(textContent(creditBadge), 'read-only')
 
   // PoolSection and TotalsSection show loading indicator while usage.isLoading is true
   h.setQuery(['codex-lb', 'status'], { data: { configured: true, mode: 'read_only', tiers: null }, isLoading: false, isError: false })
@@ -840,6 +904,7 @@ test('CreditsSection disables redemption when /status is read_only even with cac
   h.setQuery(['codex-lb', 'credits'], { data: { can_redeem: true, credits: [credit] }, isLoading: false, isError: false })
 
   let tree = renderPage()
+  assertHeaderBadge(tree, 'read/write')
   const redeemBtn = findAll(findSectionByTitle(tree, 'Banked reset credits'), n => n.type === Button)[0]
   assert.ok(redeemBtn)
   redeemBtn.props.onClick()
@@ -849,9 +914,13 @@ test('CreditsSection disables redemption when /status is read_only even with cac
   // /status flips to read_only while /reset-credits still serves cached can_redeem: true
   h.setQuery(['codex-lb', 'status'], { data: { configured: true, mode: 'read_only', tiers: null }, isLoading: false, isError: false })
   tree = renderPage()
+  assertHeaderBadge(tree, 'read-only')
   const section = findSectionByTitle(tree, 'Banked reset credits')
   assert.equal(findAll(section, n => n.type === Button).length, 0, 'read_only status must hide Redeem buttons despite stale credits.can_redeem')
-  assert.equal(findAll(section, n => n.type === Badge && textContent(n) === 'read-only').length, 1)
+  const [tip] = findAll(section, n => n.type === Tip)
+  assert.equal(tip.props.label, 'Set mode: read_write in plugin settings to redeem')
+  assert.equal(tip.props.children.type, Badge)
+  assert.equal(textContent(tip.props.children), 'read-only')
 
   const dialog = findAll(tree, n => n.type === ConfirmDialog)[0]
   assert.equal(dialog.props.open, false, 'dialog must close when /status becomes read_only')
@@ -1126,8 +1195,19 @@ test('CreditsSection closes dialog and disables redemption when /status returns 
   tree = renderPage()
   assert.equal(findAll(tree, n => n.type === ConfirmDialog)[0].props.open, true)
 
+  // A transient error leaves the last known mode and credit action visible.
+  h.setQuery(['codex-lb', 'status'], {
+    data: { configured: true, mode: 'read_write', tiers: null },
+    isError: true,
+    error: new Error('502: {"detail":"codex-lb answered HTTP 502 for /usage"}')
+  })
+  tree = renderPage()
+  assertHeaderBadge(tree, 'read/write · stale')
+  assert.equal(findAll(findSectionByTitle(tree, 'Banked reset credits'), n => n.type === Button).length, 1)
+  assert.equal(findAll(tree, n => n.type === ConfirmDialog)[0].props.open, true)
+
   // /status fails with HTTP 404 while retaining cached configured: true, mode: 'read_write'
-  const notFoundError = Object.assign(new Error('HTTP 404: No such API endpoint'), { status: 404 })
+  const notFoundError = new Error('404: {"detail": "No such API endpoint"}')
   h.setQuery(['codex-lb', 'status'], {
     data: { configured: true, mode: 'read_write', tiers: null },
     isLoading: false,
@@ -1135,11 +1215,15 @@ test('CreditsSection closes dialog and disables redemption when /status returns 
     error: notFoundError
   })
   tree = renderPage()
+  assertHeaderBadge(tree, 'unavailable')
   assert.equal(h.getQueryOpts(['codex-lb', 'credits']).enabled, false, '404 status must disable credits query')
 
   const section = findSectionByTitle(tree, 'Banked reset credits')
   assert.equal(findAll(section, n => n.type === Button).length, 0, '404 status must disable/hide Redeem buttons despite cached read_write data')
-  assert.equal(findAll(section, n => n.type === Tip)[0].props.label, 'Backend status is unavailable; redeeming is disabled')
+  const [tip] = findAll(section, n => n.type === Tip)
+  assert.equal(tip.props.label, 'Backend status is unavailable; redeeming is disabled')
+  assert.equal(tip.props.children.type, Badge)
+  assert.equal(textContent(tip.props.children), 'unavailable')
 
   const dialog = findAll(tree, n => n.type === ConfirmDialog)[0]
   assert.equal(dialog.props.open, false, 'dialog must close immediately when /status returns 404')
