@@ -9,10 +9,14 @@ child, so nothing here may live only in memory: per-session state goes through
 
 from __future__ import annotations
 
+import http.client
+import ipaddress
 import json
 import logging
+import re
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections.abc import Mapping
 from typing import Any
@@ -43,13 +47,39 @@ def settings() -> dict[str, Any]:
 
 
 def _norm_url(url: Any) -> str:
-    return str(url or "").strip().rstrip("/").lower()
+    if not isinstance(url, str):
+        return ""
+    url = url.strip(" ")
+    if any(c.isspace() or not c.isprintable() or c in "?#\\" for c in url):
+        return ""
+    try:
+        parts = urllib.parse.urlsplit(url)
+        host, port = parts.hostname, parts.port
+        if parts.scheme not in ("http", "https") or not host or "@" in parts.netloc or parts.netloc.endswith(":"):
+            return ""
+        if parts.netloc.startswith("["):
+            if not re.fullmatch(r"\[[0-9a-fA-F:.]+(?:%25[\w.~-]+)?\](?::[0-9]+)?", parts.netloc, re.ASCII):
+                return ""
+            host = f"[{ipaddress.ip_address(host)}]"
+        else:
+            name = host.removesuffix(".")
+            if len(name) > 253 or not all(
+                re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label) for label in name.split(".")
+            ):
+                return ""
+    except ValueError:
+        return ""
+    if port is not None and port != (443 if parts.scheme == "https" else 80):
+        host = f"{host}:{port}"
+    return urllib.parse.urlunsplit((parts.scheme, host, parts.path.rstrip("/"), "", ""))
 
 
 def base_urls(cfg: Mapping[str, Any] | None = None) -> list[str]:
     raw = (cfg if cfg is not None else settings()).get("base_urls") or []
     if isinstance(raw, str):
         raw = [raw]
+    if not isinstance(raw, (list, tuple)):
+        return []
     return [u for u in (_norm_url(x) for x in raw) if u]
 
 
@@ -239,6 +269,26 @@ class CodexLbError(RuntimeError):
         self.status = status
 
 
+class _RejectRedirects(urllib.request.HTTPRedirectHandler, urllib.request.HTTPErrorProcessor):
+    """Dispatch HTTP status codes and finish redirects at the original response."""
+
+    def http_error_302(self, req, fp, code, msg, headers):
+        fp.close()
+        raise CodexLbError(f"codex-lb answered HTTP {code}", code)
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return self.http_error_302(req, fp, code, msg, headers)
+
+
+_HTTP_OPENER = urllib.request.OpenerDirector()
+_HTTP_OPENER.add_handler(urllib.request.HTTPHandler())
+_HTTP_OPENER.add_handler(urllib.request.HTTPSHandler())
+_HTTP_OPENER.add_handler(urllib.request.HTTPDefaultErrorHandler())
+_HTTP_OPENER.add_handler(_RejectRedirects())
+
+
 def _request(method: str, path: str, body: dict | None = None) -> Any:
     urls = base_urls()
     if not urls:
@@ -247,22 +297,28 @@ def _request(method: str, path: str, body: dict | None = None) -> Any:
     if not key:
         raise CodexLbError(f"No API key: set {SECRET_NAME} in the plugin's settings")
     data = json.dumps(body).encode() if body is not None else None
-    req = urllib.request.Request(
-        urls[0] + path,
-        data=data,
-        method=method,
-        headers={
-            "Authorization": f"Bearer {key}",
-            "Accept": "application/json",
-            **({"Content-Type": "application/json"} if data is not None else {}),
-        },
-    )
     try:
-        with urllib.request.urlopen(req, timeout=_HTTP_TIMEOUT) as resp:  # noqa: S310 - user-configured URL
-            return json.loads(resp.read(_MAX_BODY) or b"null")
+        req = urllib.request.Request(
+            urls[0] + path,
+            data=data,
+            method=method,
+            headers={
+                "Authorization": f"Bearer {key}",
+                "Accept": "application/json",
+                **({"Content-Type": "application/json"} if data is not None else {}),
+            },
+        )
+        with _HTTP_OPENER.open(req, timeout=_HTTP_TIMEOUT) as resp:
+            raw = resp.read(_MAX_BODY + 1)
+            if len(raw) > _MAX_BODY:
+                raise CodexLbError("codex-lb response too large")
+            return json.loads(raw or b"null")
     except urllib.error.HTTPError as exc:
-        raise CodexLbError(f"codex-lb answered HTTP {exc.code} for {path}", exc.code) from None
-    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+        try:
+            raise CodexLbError(f"codex-lb answered HTTP {exc.code} for {path}", exc.code) from None
+        finally:
+            exc.close()
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError, http.client.HTTPException) as exc:
         raise CodexLbError(f"codex-lb unreachable: {type(exc).__name__}") from None
 
 
