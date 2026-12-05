@@ -33,7 +33,7 @@ Then in Hermes Desktop, **Settings → Plugins → codex-lb**:
 
 | Setting | What to put |
 |---|---|
-| codex-lb base URLs | The `/v1` URL(s) your Hermes provider uses for codex-lb, e.g. `http://codex-lb.local:2455/v1`. Only requests to these URLs are touched. |
+| codex-lb base URLs | The `/v1` URL(s) your Hermes provider uses for codex-lb, e.g. `http://codex-lb.example:2455/v1`. Middleware matches all listed URLs; `base_urls[0]` is used for management API calls (`/v1/usage`, `/v1/reset-credit`). |
 | Default fast mode | `off` (default), `on` or `auto` for sessions that haven't used `/lbfast`. |
 | Access mode | `read_only` (default) or `read_write`. |
 | codex-lb API key | A codex-lb proxy API key, stored as `CODEX_LB_PLUGIN_API_KEY`. |
@@ -52,10 +52,11 @@ The same settings live in `config.yaml` under `plugins.entries.codex-lb.settings
 
 ## What it does on your machine (disclosure)
 
-- **Network:** HTTP requests to the codex-lb base URL(s) you configure (`/v1/usage`,
-  `/v1/reset-credit`), with the API key you set. Nothing else.
-- **Model requests:** adds `service_tier: "priority"` to requests bound for those URLs, only
-  while fast mode is on for that session. The priority tier uses more of your subscription quota.
+- **Network:** HTTP requests to `base_urls[0]` (the first configured codex-lb base URL) for
+  `/v1/usage` and `/v1/reset-credit`, with the API key you set. Nothing else.
+- **Model requests:** adds `service_tier: "priority"` to requests bound for any configured URL in
+  `base_urls`, only while fast mode is on for that session. The priority tier uses more of your
+  subscription quota.
 - **Writes upstream:** redeeming a reset credit (`POST /v1/reset-credit`), only in
   `read_write` mode and only after you confirm in the dialog. Redeems are logged locally.
 - **Local storage:** `plugin-data/codex-lb/state.db` in your Hermes profile: per-session fast
@@ -64,8 +65,9 @@ The same settings live in `config.yaml` under `plugins.entries.codex-lb.settings
   "Allow reset-credit redemption" cannot redeem (gcs8/codex-lb#2 shipped 2026-10-16).
   Upstream codex-lb lets any key that can read usage also redeem, so against upstream use a
   key whose account pool you're comfortable with.
-- No telemetry, no shell commands, no background processes. The desktop page polls the
-  plugin's own backend once a minute while it's open.
+- No telemetry, no shell commands, no background processes. While Hermes Desktop is open, the
+  status-bar chip polls the plugin's backend (`/status` and `/usage`) every 60 seconds; opening
+  the Codex-LB page also polls `/reset-credits` every 60 seconds.
 
 ## Known limits
 

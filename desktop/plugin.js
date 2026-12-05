@@ -16,6 +16,7 @@ import { jsx, jsxs } from 'react/jsx-runtime'
 const ID = 'codex-lb'
 const PATH = '/codex-lb'
 const POLL_MS = 60000
+const LITERAL_PREFIX = 'literal:'
 
 let rest = null
 
@@ -183,6 +184,12 @@ function TotalsSection({ usage, loading = false }) {
   })
 }
 
+function tierLabel(tier) {
+  if (tier === 'unknown') return 'none'
+  if (typeof tier === 'string' && tier.startsWith(LITERAL_PREFIX)) return tier.slice(LITERAL_PREFIX.length)
+  return String(tier)
+}
+
 function TierSection({ tiers }) {
   if (!tiers) return null
   const last = tiers.last
@@ -208,7 +215,7 @@ function TierSection({ tiers }) {
         last
           ? jsx(Row, {
               label: 'Last request',
-              value: `asked ${last.requested}, reported ${last.served === 'unknown' ? 'none' : last.served}`
+              value: `asked ${last.requested}, reported ${tierLabel(last.served)}`
             })
           : null
       ]

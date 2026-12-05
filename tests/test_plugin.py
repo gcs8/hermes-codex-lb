@@ -10,7 +10,9 @@ import importlib.util
 import io
 import json
 import os
+import shutil
 import sqlite3
+import subprocess
 import sys
 import threading
 import types
@@ -49,7 +51,8 @@ def plugin(tmp_path, monkeypatch):
     monkeypatch.setattr(core, "settings", lambda: dict(cfg))
     monkeypatch.setattr(core, "api_key", lambda: "test-key")
     yield types.SimpleNamespace(mod=mod, core=core, cfg=cfg)
-    sys.modules.pop("codexlb_under_test", None)
+    for name in [k for k in sys.modules if k == "codexlb_under_test" or k.startswith("codexlb_under_test.")]:
+        sys.modules.pop(name, None)
 
 
 def _request():
@@ -260,13 +263,17 @@ def test_malformed_config_leaves_provider_alone(config, monkeypatch, tmp_path):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setattr(config_module, "load_config_readonly", lambda: config)
     mod = _load_package()
-    assert mod.lbcore.base_urls() == []
-    req = _request()
-    next_call = Mock()
-    assert mod._on_llm_request(req, BASE, "s1") is None
-    assert mod._on_llm_execution(req, next_call, BASE, "s1") is next_call.return_value
-    next_call.assert_called_once_with(req)
-    assert mod.lbcore.tier_summary("s1")["counts"] == []
+    try:
+        assert mod.lbcore.base_urls() == []
+        req = _request()
+        next_call = Mock()
+        assert mod._on_llm_request(req, BASE, "s1") is None
+        assert mod._on_llm_execution(req, next_call, BASE, "s1") is next_call.return_value
+        next_call.assert_called_once_with(req)
+        assert mod.lbcore.tier_summary("s1")["counts"] == []
+    finally:
+        for name in [k for k in sys.modules if k == "codexlb_under_test" or k.startswith("codexlb_under_test.")]:
+            sys.modules.pop(name, None)
 
 
 @pytest.mark.parametrize("value", [True, 1, {BASE: True}])
@@ -303,6 +310,18 @@ def test_lbfast_default_and_unavailable_storage(plugin, monkeypatch):
 class _Fake:
     def __init__(self):
         self.calls = []
+        self.usage_status = 200
+        self.usage_payload = {
+            "request_count": 3,
+            "total_tokens": 100,
+            "cached_input_tokens": 80,
+            "total_cost_usd": 1.5,
+            "limits": [],
+            "upstream_limits": [],
+            "account_pool_usage": {"primary": 72.0, "secondary": 40.5},
+        }
+        self.usage_raw = None
+        self.credits_status = 200
         self.credits = [
             {
                 "account_id": "acc1",
@@ -311,6 +330,8 @@ class _Fake:
                 "expiredAt": "2026-10-20T00:00:00Z",
             }
         ]
+        self.post_status = 200
+        self.post_payload = {"code": "ok", "windows_reset": 1, "redeemed_at": None}
 
 
 def _serve(fake):
@@ -318,50 +339,46 @@ def _serve(fake):
         def log_message(self, *a):
             pass
 
-        def _send(self, code, payload):
-            body = json.dumps(payload).encode()
+        def _send_bytes(self, code, body):
             self.send_response(code)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
 
+        def _send(self, code, payload):
+            self._send_bytes(code, json.dumps(payload).encode())
+
         def do_GET(self):
             fake.calls.append(("GET", self.path, self.headers.get("Authorization")))
             if self.path == "/v1/usage":
-                return self._send(
-                    200,
-                    {
-                        "request_count": 3,
-                        "total_tokens": 100,
-                        "cached_input_tokens": 80,
-                        "total_cost_usd": 1.5,
-                        "limits": [],
-                        "upstream_limits": [],
-                        "account_pool_usage": {"primary": 72.0, "secondary": 40.5},
-                    },
-                )
+                if fake.usage_raw is not None:
+                    return self._send_bytes(fake.usage_status, fake.usage_raw)
+                return self._send(fake.usage_status, fake.usage_payload)
             if self.path == "/v1/reset-credit":
-                return self._send(200, fake.credits)
+                return self._send(fake.credits_status, fake.credits)
             self._send(404, {})
 
         def do_POST(self):
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             fake.calls.append(("POST", self.path, body))
-            self._send(200, {"code": "ok", "windows_reset": 1, "redeemed_at": None})
+            self._send(fake.post_status, fake.post_payload)
 
     srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
-    return srv
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    return srv, thread
 
 
 @pytest.fixture
 def lb(plugin):
     fake = _Fake()
-    srv = _serve(fake)
+    srv, thread = _serve(fake)
     plugin.cfg["base_urls"] = [f"http://127.0.0.1:{srv.server_address[1]}/v1"]
     yield types.SimpleNamespace(fake=fake, core=plugin.core, cfg=plugin.cfg)
     srv.shutdown()
+    srv.server_close()
+    thread.join(timeout=5)
 
 
 def test_usage_maps_pool_and_sends_key(lb):
@@ -652,3 +669,648 @@ def test_redeem_preserves_success_when_audit_is_unavailable(lb, monkeypatch, err
     }
     assert out["audit_warning"] in caplog.text
     assert [method for method, *_ in lb.fake.calls] == ["GET", "POST"]
+
+
+def _state_db_path(core) -> Path:
+    db_path = Path(os.environ["HERMES_HOME"]) / "plugin-data" / core.PLUGIN_ID / "state.db"
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    return db_path
+
+
+def test_db_closes_connection_when_schema_init_fails(plugin, monkeypatch):
+    import plugins.plugin_storage as plugin_storage
+
+    class _BoomConn:
+        def __init__(self):
+            self.closed = False
+
+        def executescript(self, _sql):
+            raise RuntimeError("schema boom")
+
+        def close(self):
+            self.closed = True
+
+    conn = _BoomConn()
+    monkeypatch.setattr(plugin_storage, "plugin_db", lambda *_a, **_k: conn)
+    with pytest.raises(RuntimeError, match="schema boom"):
+        plugin.core._db()
+    assert conn.closed is True
+
+
+def test_set_fast_rejects_blank_session_and_invalid_mode(plugin):
+    for bad_sid in ("", "   ", "\t\n", None):
+        with pytest.raises(ValueError, match="session_id"):
+            plugin.core.set_fast(bad_sid, "on")
+    with pytest.raises(ValueError, match="fast mode"):
+        plugin.core.set_fast("s1", "turbo")
+
+
+def test_record_tier_normalizes_scalars_avoids_unknown_collision_and_handles_non_scalars(plugin):
+    core = plugin.core
+    core.record_tier("s1", " Priority ", " PRIORITY ")
+    core.record_tier("s1", "priority", " unknown ")  # literal "unknown" must not collide with unreported
+    core.record_tier("s1", "priority", None)
+    core.record_tier("s1", "priority", "   ")
+    core.record_tier("s1", "priority", {"nested": "obj"})
+    core.record_tier("s1", ["not", "scalar"], object())
+    summary = core.tier_summary("s1")
+    assert summary["priority_requested"] == 5
+    assert summary["priority_reported"] == 1
+    assert summary["priority_reported_other"] == 1
+    assert summary["priority_unreported"] == 3
+    assert summary["priority_reported_by_tier"][f"{core._LITERAL_PREFIX}{core.UNKNOWN_TIER}"] == 1
+    assert summary["priority_reported_by_tier"][core.UNKNOWN_TIER] == 3
+    assert summary["last"]["requested"] == "none"
+    assert summary["last"]["served"] == core.UNKNOWN_TIER
+
+
+def test_record_tier_bijective_literal_escaping_and_lbfast_status_rendering(plugin, monkeypatch):
+    core = plugin.core
+    ticks = iter([10.0, 20.0, 30.0])
+    monkeypatch.setattr(core.time, "time", lambda: next(ticks))
+    monkeypatch.setattr(plugin.mod, "_session_id", lambda: "s-esc")
+
+    core.record_tier("s-esc", "priority", None)
+    core.record_tier("s-esc", "priority", "unknown")
+    core.record_tier("s-esc", "priority", "literal:unknown")
+
+    summary = core.tier_summary("s-esc")
+    assert len(summary["counts"]) == 3
+    assert summary["priority_requested"] == 3
+    assert summary["priority_reported"] == 0
+    assert summary["priority_unreported"] == 1
+    assert summary["priority_reported_other"] == 2
+    assert summary["priority_reported_by_tier"] == {
+        "literal:literal:unknown": 1,
+        "literal:unknown": 1,
+        "unknown": 1,
+    }
+
+    status = plugin.mod._lbfast("status")
+    assert "reported tier for 3 priority request(s): 1 literal:unknown, 1 unknown, 1 none" in status
+    assert "last request: asked priority, reported literal:unknown" in status
+
+    assert plugin.mod._tier_word("unknown") == "none"
+    assert plugin.mod._tier_word("literal:unknown") == "unknown"
+    assert plugin.mod._tier_word("literal:literal:unknown") == "literal:unknown"
+
+
+def test_fresh_db_initializes_schema_user_version(plugin):
+    conn = plugin.core._db()
+    try:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == plugin.core._SCHEMA_VERSION
+    finally:
+        conn.close()
+
+
+def test_legacy_db_migrates_literal_served_tiers_without_collision(plugin, monkeypatch):
+    core = plugin.core
+    db_path = _state_db_path(core)
+    raw = sqlite3.connect(db_path)
+    try:
+        raw.executescript(core._SCHEMA)
+        with raw:
+            raw.execute(
+                "INSERT INTO tier_counts(session_id, requested, served, n, last_at) VALUES (?, ?, ?, ?, ?)",
+                ("s1", "priority", "literal:unknown", 1, 10.0),
+            )
+            raw.execute(
+                "INSERT INTO tier_counts(session_id, requested, served, n, last_at) VALUES (?, ?, ?, ?, ?)",
+                ("s1", "priority", "literal:literal:unknown", 1, 9.0),
+            )
+            raw.execute(
+                "INSERT INTO tier_counts(session_id, requested, served, n, last_at) VALUES (?, ?, ?, ?, ?)",
+                ("s2", "priority", "literal:unknown", 1, 10.0),
+            )
+        assert raw.execute("PRAGMA user_version").fetchone()[0] == 0
+    finally:
+        raw.close()
+
+    ticks = iter([20.0, 21.0])
+    monkeypatch.setattr(core.time, "time", lambda: next(ticks))
+    core.record_tier("s1", "priority", "unknown")
+    core.record_tier("s2", "priority", "unknown")
+
+    check = sqlite3.connect(db_path)
+    try:
+        assert check.execute("PRAGMA user_version").fetchone()[0] == 1
+        s1_rows = check.execute(
+            "SELECT served, n FROM tier_counts WHERE session_id = 's1' ORDER BY served"
+        ).fetchall()
+        s2_rows = check.execute(
+            "SELECT served, n FROM tier_counts WHERE session_id = 's2' ORDER BY served"
+        ).fetchall()
+    finally:
+        check.close()
+
+    assert s1_rows == [
+        ("literal:literal:literal:unknown", 1),
+        ("literal:literal:unknown", 1),
+        ("literal:unknown", 1),
+    ]
+    assert s2_rows == [
+        ("literal:literal:unknown", 1),
+        ("literal:unknown", 1),
+    ]
+
+    monkeypatch.setattr(plugin.mod, "_session_id", lambda: "s1")
+    s1_status = plugin.mod._lbfast("status")
+    assert (
+        "reported tier for 3 priority request(s): 1 literal:literal:unknown, 1 literal:unknown, 1 unknown" in s1_status
+    )
+    assert "last request: asked priority, reported unknown" in s1_status
+
+    monkeypatch.setattr(plugin.mod, "_session_id", lambda: "s2")
+    s2_status = plugin.mod._lbfast("status")
+    assert "reported tier for 2 priority request(s): 1 literal:unknown, 1 unknown" in s2_status
+    assert "last request: asked priority, reported unknown" in s2_status
+
+    # Reopening after migration is idempotent and does not re-escape rows.
+    assert core.tier_summary("s1")["priority_reported_by_tier"] == {
+        "literal:literal:literal:unknown": 1,
+        "literal:literal:unknown": 1,
+        "literal:unknown": 1,
+    }
+
+
+def test_legacy_db_migrates_turn_window_and_literal_served_tiers_together(plugin):
+    core = plugin.core
+    db_path = _state_db_path(core)
+    raw = sqlite3.connect(db_path)
+    try:
+        with raw:
+            raw.execute("CREATE TABLE turn_window (session_id TEXT PRIMARY KEY, opened_at REAL NOT NULL)")
+            raw.execute("INSERT INTO turn_window VALUES ('s1', 1000.0)")
+            raw.execute(
+                "CREATE TABLE tier_counts ("
+                "session_id TEXT NOT NULL, requested TEXT NOT NULL, served TEXT NOT NULL, "
+                "n INTEGER NOT NULL DEFAULT 0, last_at REAL NOT NULL, "
+                "PRIMARY KEY (session_id, requested, served))"
+            )
+            raw.execute("INSERT INTO tier_counts VALUES ('s1', 'priority', 'literal:unknown', 2, 10.0)")
+        assert raw.execute("PRAGMA user_version").fetchone()[0] == 0
+    finally:
+        raw.close()
+
+    with closing(core._db()) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == core._SCHEMA_VERSION
+        assert conn.execute("SELECT opened_at, turn_id FROM turn_window WHERE session_id = 's1'").fetchone() == (
+            1000.0,
+            "",
+        )
+        assert conn.execute("SELECT served, n FROM tier_counts WHERE session_id = 's1'").fetchall() == [
+            ("literal:literal:unknown", 2)
+        ]
+
+
+def test_legacy_db_migrates_mixed_case_and_padded_literal_served_tiers(plugin, monkeypatch):
+    core = plugin.core
+    db_path = _state_db_path(core)
+    raw = sqlite3.connect(db_path)
+    try:
+        raw.executescript(core._SCHEMA)
+        with raw:
+            raw.execute(
+                "INSERT INTO tier_counts(session_id, requested, served, n, last_at) VALUES (?, ?, ?, ?, ?)",
+                ("s1", "priority", "literal:Unknown", 1, 10.0),
+            )
+            raw.execute(
+                "INSERT INTO tier_counts(session_id, requested, served, n, last_at) VALUES (?, ?, ?, ?, ?)",
+                ("s2", "priority", "literal:Unknown", 1, 10.0),
+            )
+            raw.execute(
+                "INSERT INTO tier_counts(session_id, requested, served, n, last_at) VALUES (?, ?, ?, ?, ?)",
+                ("s2", "priority", "literal:unknown", 1, 15.0),
+            )
+            raw.execute(
+                "INSERT INTO tier_counts(session_id, requested, served, n, last_at) VALUES (?, ?, ?, ?, ?)",
+                ("s3", "priority", "LITERAL:unknown", 2, 12.0),
+            )
+            raw.execute(
+                "INSERT INTO tier_counts(session_id, requested, served, n, last_at) VALUES (?, ?, ?, ?, ?)",
+                ("s3", "priority", " literal:Unknown ", 3, 18.0),
+            )
+        assert raw.execute("PRAGMA user_version").fetchone()[0] == 0
+    finally:
+        raw.close()
+
+    monkeypatch.setattr(core.time, "time", lambda: 20.0)
+    core.record_tier("s1", "priority", "literal:Unknown")
+
+    check = sqlite3.connect(db_path)
+    try:
+        assert check.execute("PRAGMA user_version").fetchone()[0] == 1
+        s1_rows = check.execute(
+            "SELECT session_id, requested, served, n, last_at FROM tier_counts WHERE session_id = 's1'"
+        ).fetchall()
+        s2_rows = check.execute(
+            "SELECT session_id, requested, served, n, last_at FROM tier_counts WHERE session_id = 's2'"
+        ).fetchall()
+        s3_rows = check.execute(
+            "SELECT session_id, requested, served, n, last_at FROM tier_counts WHERE session_id = 's3'"
+        ).fetchall()
+    finally:
+        check.close()
+
+    assert s1_rows == [("s1", "priority", "literal:literal:unknown", 2, 20.0)]
+    assert s2_rows == [("s2", "priority", "literal:literal:unknown", 2, 15.0)]
+    assert s3_rows == [("s3", "priority", "literal:literal:unknown", 5, 18.0)]
+
+    monkeypatch.setattr(plugin.mod, "_session_id", lambda: "s1")
+    s1_status = plugin.mod._lbfast("status")
+    assert "reported tier for 2 priority request(s): 2 literal:unknown" in s1_status
+    assert "literal:Unknown" not in s1_status
+    assert "last request: asked priority, reported literal:unknown" in s1_status
+
+    s2_summary = core.tier_summary("s2")
+    assert s2_summary["priority_reported_by_tier"] == {"literal:literal:unknown": 2}
+    assert s2_summary["last"] == {"requested": "priority", "served": "literal:literal:unknown", "at": 15.0}
+
+    s3_summary = core.tier_summary("s3")
+    assert s3_summary["priority_reported_by_tier"] == {"literal:literal:unknown": 5}
+    assert s3_summary["last"] == {"requested": "priority", "served": "literal:literal:unknown", "at": 18.0}
+
+
+def test_tier_summary_case_folds_remaining_mixed_case_served_rows(plugin, monkeypatch):
+    core = plugin.core
+    conn = core._db()
+    try:
+        with conn:
+            conn.execute(
+                "INSERT INTO tier_counts(session_id, requested, served, n, last_at) VALUES (?, ?, ?, ?, ?)",
+                ("s1", "priority", "literal:literal:Unknown", 1, 10.0),
+            )
+            conn.execute(
+                "INSERT INTO tier_counts(session_id, requested, served, n, last_at) VALUES (?, ?, ?, ?, ?)",
+                ("s1", "priority", "literal:literal:unknown", 1, 15.0),
+            )
+            conn.execute(
+                "INSERT INTO tier_counts(session_id, requested, served, n, last_at) VALUES (?, ?, ?, ?, ?)",
+                ("s1", "priority", " Default ", 2, 12.0),
+            )
+            conn.execute(
+                "INSERT INTO tier_counts(session_id, requested, served, n, last_at) VALUES (?, ?, ?, ?, ?)",
+                ("s1", "priority", "default", 1, 11.0),
+            )
+    finally:
+        conn.close()
+
+    summary = core.tier_summary("s1")
+    assert summary["priority_requested"] == 5
+    assert summary["priority_reported_other"] == 5
+    assert summary["priority_unreported"] == 0
+    assert summary["priority_reported_by_tier"] == {"default": 3, "literal:literal:unknown": 2}
+    assert summary["last"] == {"requested": "priority", "served": "literal:literal:unknown", "at": 15.0}
+
+    monkeypatch.setattr(plugin.mod, "_session_id", lambda: "s1")
+    status = plugin.mod._lbfast("status")
+    assert "reported tier for 5 priority request(s): 3 default, 2 literal:unknown" in status
+    assert "literal:Unknown" not in status
+
+
+def test_desktop_tier_section_decodes_escaped_served_tiers():
+    node = shutil.which("node")
+    assert node is not None, "node is required to verify desktop/plugin.js"
+    js_harness = r"""
+import fs from 'node:fs'
+import vm from 'node:vm'
+
+const pluginPath = process.argv[1]
+const source = fs.readFileSync(pluginPath, 'utf8')
+let activeTiers = null
+
+const sdkStub = new vm.SyntheticModule(
+  [
+    'Badge', 'Button', 'ConfirmDialog', 'EmptyState', 'host', 'relativeTime',
+    'ROUTES_AREA', 'SIDEBAR_NAV_AREA', 'STATUSBAR_AREAS', 'StatusDot', 'Tip',
+    'useMutation', 'useQuery', 'useQueryClient',
+  ],
+  function () {
+    const pass = props => props
+    for (const name of ['Badge', 'Button', 'ConfirmDialog', 'EmptyState', 'StatusDot', 'Tip']) {
+      this.setExport(name, pass)
+    }
+    this.setExport('host', { notify() {}, navigate() {} })
+    this.setExport('relativeTime', String)
+    this.setExport('ROUTES_AREA', 'routes')
+    this.setExport('SIDEBAR_NAV_AREA', 'sidebar')
+    this.setExport('STATUSBAR_AREAS', { right: 'statusbar-right' })
+    this.setExport('useMutation', () => ({ mutateAsync: async () => {} }))
+    this.setExport('useQueryClient', () => ({ invalidateQueries() {} }))
+    this.setExport('useQuery', ({ queryKey }) => {
+      if (queryKey[1] === 'status') {
+        return {
+          isLoading: false,
+          refetch() {},
+          data: { configured: true, mode: 'read_only', tiers: activeTiers },
+        }
+      }
+      return { isLoading: false, isError: false, refetch() {}, data: {} }
+    })
+  }
+)
+
+const reactStub = new vm.SyntheticModule(['useEffect', 'useRef', 'useState'], function () {
+  this.setExport('useEffect', () => {})
+  this.setExport('useRef', init => ({ current: init }))
+  this.setExport('useState', init => [init, () => {}])
+})
+
+const jsxStub = new vm.SyntheticModule(['jsx', 'jsxs'], function () {
+  const mk = (type, props) => ({ type, props })
+  this.setExport('jsx', mk)
+  this.setExport('jsxs', mk)
+})
+
+const mod = new vm.SourceTextModule(source, { identifier: pluginPath })
+await mod.link(specifier => {
+  if (specifier === '@hermes/plugin-sdk') return sdkStub
+  if (specifier === 'react') return reactStub
+  if (specifier === 'react/jsx-runtime') return jsxStub
+  throw new Error(`Unexpected import: ${specifier}`)
+})
+await mod.evaluate()
+
+const registered = new Map()
+mod.namespace.default.register({
+  rest: async () => ({}),
+  registerMany(items) {
+    for (const item of items) registered.set(item.id, item)
+  },
+})
+
+function collectRows(node, out = []) {
+  if (node == null || typeof node !== 'object') return out
+  if (Array.isArray(node)) {
+    for (const item of node) collectRows(item, out)
+    return out
+  }
+  if (typeof node.type === 'function') {
+    if (node.type.name === 'Row') out.push({ label: node.props.label, value: node.props.value })
+    return collectRows(node.type(node.props || {}), out)
+  }
+  return collectRows(node.props?.children, out)
+}
+
+const cases = [
+  ['literal:literal:unknown', 'asked priority, reported literal:unknown'],
+  ['literal:unknown', 'asked priority, reported unknown'],
+  ['unknown', 'asked priority, reported none'],
+  ['default', 'asked priority, reported default'],
+]
+
+for (const [served, expected] of cases) {
+  activeTiers = {
+    priority_requested: 1,
+    priority_reported: 0,
+    priority_reported_other: served === 'unknown' ? 0 : 1,
+    priority_unreported: served === 'unknown' ? 1 : 0,
+    last: { requested: 'priority', served, at: 10.0 },
+  }
+  const rows = collectRows(registered.get('page').render())
+  const lastRow = rows.find(r => r.label === 'Last request')
+  if (!lastRow || lastRow.value !== expected) {
+    throw new Error(`For served=${served}: expected ${JSON.stringify(expected)}, got ${JSON.stringify(lastRow?.value)}`)
+  }
+}
+"""
+    proc = subprocess.run(  # noqa: S603 - fixed local node binary verifying desktop/plugin.js
+        [
+            node,
+            "--experimental-vm-modules",
+            "--input-type=module",
+            "-e",
+            js_harness,
+            str(ROOT / "desktop" / "plugin.js"),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"node check failed:\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+
+
+def test_tier_summary_merges_legacy_mixed_case_rows_with_normalized_rows(plugin, monkeypatch):
+    core = plugin.core
+    conn = core._db()
+    try:
+        with conn:
+            conn.execute(
+                "INSERT INTO tier_counts(session_id, requested, served, n, last_at) VALUES (?, ?, ?, ?, ?)",
+                ("s1", "Priority", "priority", 1, 10.0),
+            )
+    finally:
+        conn.close()
+
+    monkeypatch.setattr(core.time, "time", lambda: 20.0)
+    core.record_tier("s1", "priority", "priority")
+
+    summary = core.tier_summary("s1")
+    assert summary["priority_requested"] == 2
+    assert summary["priority_reported"] == 2
+    assert summary["priority_reported_other"] == 0
+    assert summary["priority_unreported"] == 0
+    assert summary["priority_reported_by_tier"] == {"priority": 2}
+    assert summary["counts"] == [{"requested": "priority", "served": "priority", "n": 2}]
+    assert summary["last"] == {"requested": "priority", "served": "priority", "at": 20.0}
+
+    total = core.tier_summary(None)
+    assert total["priority_requested"] == 2
+    assert total["priority_reported"] == 2
+
+
+def test_tier_summary_distinguishes_empty_session_and_aggregates_multi_session(plugin, monkeypatch):
+    core = plugin.core
+    ticks = iter([100.0, 200.0, 300.0])
+    monkeypatch.setattr(core.time, "time", lambda: next(ticks))
+    core.record_tier("s1", "priority", "default")
+    core.record_tier("s2", "priority", "priority")
+    core.record_tier("s2", None, "default")
+
+    s1 = core.tier_summary("s1")
+    assert s1["priority_requested"] == 1
+    assert s1["last"] == {"requested": "priority", "served": "default", "at": 100.0}
+
+    empty = core.tier_summary("")
+    assert empty["counts"] == []
+    assert empty["priority_requested"] == 0
+    assert empty["last"] is None
+
+    total = core.tier_summary(None)
+    assert total["priority_requested"] == 2
+    assert total["priority_reported"] == 1
+    assert total["priority_reported_other"] == 1
+    assert total["last"] == {"requested": "none", "served": "default", "at": 300.0}
+
+
+def test_settings_and_api_key_read_hermes_sources(tmp_path, monkeypatch):
+    import hermes_cli.config as hermes_config
+
+    try:
+        import agent.secret_scope as secret_scope
+    except ImportError:
+        agent_pkg = types.ModuleType("agent")
+        secret_scope = types.ModuleType("agent.secret_scope")
+        agent_pkg.secret_scope = secret_scope
+        monkeypatch.setitem(sys.modules, "agent", agent_pkg)
+        monkeypatch.setitem(sys.modules, "agent.secret_scope", secret_scope)
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes"))
+    (tmp_path / ".hermes").mkdir()
+    mod = _load_package()
+    try:
+        core = mod.lbcore
+        monkeypatch.setattr(
+            hermes_config,
+            "load_config_readonly",
+            lambda: {"plugins": {"entries": {"codex-lb": {"settings": {"mode": "read_write"}}}}},
+        )
+        assert core.settings() == {"mode": "read_write"}
+
+        bad_configs = (
+            None,
+            {},
+            {"plugins": None},
+            {"plugins": {"entries": []}},
+            {"plugins": {"entries": {"codex-lb": "x"}}},
+        )
+        for raw in bad_configs:
+            monkeypatch.setattr(hermes_config, "load_config_readonly", lambda r=raw: r)
+            assert core.settings() == {}
+
+        monkeypatch.setattr(
+            secret_scope,
+            "get_secret",
+            lambda name: "  tok-value  " if name == core.SECRET_NAME else "",
+            raising=False,
+        )
+        assert core.api_key() == "tok-value"
+
+        monkeypatch.setattr(secret_scope, "get_secret", lambda _name: None, raising=False)
+        assert core.api_key() == ""
+    finally:
+        for name in [k for k in sys.modules if k == "codexlb_under_test" or k.startswith("codexlb_under_test.")]:
+            sys.modules.pop(name, None)
+
+
+def test_register_wires_middleware_and_command(plugin):
+    middleware = []
+    commands = []
+
+    class _Ctx:
+        def register_middleware(self, hook, fn):
+            middleware.append((hook, fn))
+
+        def register_command(self, name, fn, **kw):
+            commands.append((name, fn, kw))
+
+    plugin.mod.register(_Ctx())
+    assert middleware == [
+        ("llm_request", plugin.mod._on_llm_request),
+        ("llm_execution", plugin.mod._on_llm_execution),
+    ]
+    assert len(commands) == 1
+    assert commands[0][0] == "lbfast"
+    assert commands[0][1] is plugin.mod._lbfast
+    assert commands[0][2]["args_hint"] == "on|off|auto|status"
+
+
+def test_lbfast_auto_off_status_and_no_session(plugin, monkeypatch):
+    monkeypatch.setattr(plugin.mod, "_session_id", lambda: "s10")
+    auto_out = plugin.mod._lbfast("auto")
+    assert "auto for this session" in auto_out and "subscription quota" in auto_out
+    assert plugin.core.get_fast("s10") == "auto"
+
+    off_out = plugin.mod._lbfast("off")
+    assert "off for this session" in off_out and "subscription quota" not in off_out
+    assert plugin.core.get_fast("s10") == "off"
+
+    plugin.cfg["base_urls"] = []
+    status_out = plugin.mod._lbfast("")
+    assert "fast mode: off" in status_out
+    assert "No codex-lb base URL configured" in status_out
+
+    monkeypatch.setattr(plugin.mod, "_session_id", lambda: "")
+    assert plugin.mod._lbfast("on") == "No active session."
+
+
+def test_mask_email_edge_cases(plugin):
+    mask = plugin.core.mask_email
+    assert mask("someone@example.com") == "so…@example.com"
+    assert mask("a@example.com") == "a…@example.com"
+    assert mask("@example.com") == "…@example.com"
+    assert mask("plain-alias") == "account"
+    assert mask("") == "account"
+    assert mask(None) == "account"
+    assert mask(12345) == "account"
+
+
+def test_client_errors_missing_key_http_url_and_bad_shapes(lb, monkeypatch):
+    # Missing API key
+    monkeypatch.setattr(lb.core, "api_key", lambda: "")
+    with pytest.raises(lb.core.CodexLbError, match="CODEX_LB_PLUGIN_API_KEY"):
+        lb.core.usage()
+    monkeypatch.setattr(lb.core, "api_key", lambda: "test-key")
+
+    # Upstream HTTP error
+    lb.fake.usage_status = 500
+    with pytest.raises(lb.core.CodexLbError, match="HTTP 500") as err:
+        lb.core.usage()
+    assert err.value.status == 500
+    lb.fake.usage_status = 200
+
+    # Malformed JSON response
+    lb.fake.usage_raw = b"{not-json"
+    with pytest.raises(lb.core.CodexLbError, match="Invalid upstream response"):
+        lb.core.usage()
+    lb.fake.usage_raw = None
+
+    # Unexpected payload shapes
+    lb.fake.usage_payload = ["not", "a", "mapping"]
+    with pytest.raises(lb.core.CodexLbError, match="unexpected /v1/usage"):
+        lb.core.usage()
+    lb.fake.credits = {"not": "a list"}
+    with pytest.raises(lb.core.CodexLbError, match="unexpected /v1/reset-credit"):
+        lb.core.reset_credits()
+
+    # Network URLError
+    def fail_open(*_a, **_k):
+        raise urllib.error.URLError("connection refused")
+
+    monkeypatch.setattr(urllib.request.OpenerDirector, "open", fail_open)
+    with pytest.raises(lb.core.CodexLbError, match="unreachable: URLError"):
+        lb.core.usage()
+
+
+def test_redeem_upstream_error_logs_failure_and_raises(lb):
+    lb.cfg["mode"] = "read_write"
+    lb.fake.post_status = 502
+    with pytest.raises(lb.core.CodexLbError, match="HTTP 502") as err:
+        lb.core.redeem("acc1", "r1")
+    assert err.value.status == 502
+    history = lb.core.redeem_history()
+    assert len(history) == 1
+    assert history[0]["ok"] is False
+    assert history[0]["account"] == "so…@example.test"
+    assert "HTTP 502" in history[0]["detail"]
+
+
+def test_redeem_history_ordering_truncation_and_limit_guards(plugin, monkeypatch):
+    core = plugin.core
+    core.log_redeem("a1", True, json.dumps({"code": "ok"}))
+    core.log_redeem("a2", False, "x" * 700)
+    core.log_redeem("a3", True, json.dumps({"code": "reset"}))
+
+    hist = core.redeem_history(2)
+    assert [h["account"] for h in hist] == ["a3", "a2"]
+    assert hist[0]["ok"] is True and json.loads(hist[0]["detail"]) == {"code": "reset"}
+    assert hist[1]["ok"] is False and len(hist[1]["detail"]) == 500
+
+    assert core.redeem_history(0) == []
+    assert core.redeem_history(-1) == []
+    assert len(core.redeem_history(10_000)) == 3
+    monkeypatch.setattr(core, "_MAX_REDEEM_HISTORY", 2)
+    assert len(core.redeem_history(10_000)) == 2
+    for bad_limit in (True, False, 1.5, "10", None):
+        with pytest.raises(TypeError):
+            core.redeem_history(bad_limit)

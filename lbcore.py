@@ -32,6 +32,8 @@ FAST_MODES = ("off", "on", "auto")
 AUTO_WINDOW_SECONDS = 60
 PRIORITY = "priority"
 UNKNOWN_TIER = "unknown"  # what record_tier stores when the response carried no service_tier
+_LITERAL_PREFIX = "literal:"  # bijective escape for literal served tiers colliding with UNKNOWN_TIER or the prefix
+_MAX_REDEEM_HISTORY = 500
 _HTTP_TIMEOUT = 10.0
 _MAX_BODY = 1 << 20
 MAX_CREDIT_ID_LENGTH = 256
@@ -129,21 +131,56 @@ CREATE TABLE IF NOT EXISTS redeem_log (
 """
 
 
+_SCHEMA_VERSION = 1
+
+
+def _migrate_db(conn) -> None:
+    def has_turn_id() -> bool:
+        return any(row[1] == "turn_id" for row in conn.execute("PRAGMA table_info(turn_window)"))
+
+    needs_turn_id = not has_turn_id()
+    needs_version = conn.execute("PRAGMA user_version").fetchone()[0] < _SCHEMA_VERSION
+    if not needs_turn_id and not needs_version:
+        return
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        if not has_turn_id():  # Another process may have migrated while we waited.
+            conn.execute("ALTER TABLE turn_window ADD COLUMN turn_id TEXT NOT NULL DEFAULT ''")
+        if conn.execute("PRAGMA user_version").fetchone()[0] < _SCHEMA_VERSION:
+            rows = conn.execute("SELECT session_id, requested, served, n, last_at FROM tier_counts").fetchall()
+            legacy_rows = [
+                (sid, req, served, n, last_at)
+                for sid, req, served, n, last_at in rows
+                if isinstance(served, str) and served.strip().lower().startswith(_LITERAL_PREFIX)
+            ]
+            for sid, req, served, _n, _last_at in legacy_rows:
+                conn.execute(
+                    "DELETE FROM tier_counts WHERE session_id = ? AND requested = ? AND served = ?",
+                    (sid, req, served),
+                )
+            for sid, req, served, n, last_at in legacy_rows:
+                new_served = _LITERAL_PREFIX + served.strip().lower()
+                conn.execute(
+                    "INSERT INTO tier_counts(session_id, requested, served, n, last_at) VALUES (?, ?, ?, ?, ?) "
+                    "ON CONFLICT(session_id, requested, served) DO UPDATE "
+                    "SET n = tier_counts.n + excluded.n, last_at = MAX(tier_counts.last_at, excluded.last_at)",
+                    (sid, req, new_served, n, last_at),
+                )
+            conn.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")
+        conn.commit()
+    except BaseException:
+        if conn.in_transaction:
+            conn.rollback()
+        raise
+
+
 def _db():
     from plugins.plugin_storage import plugin_db
 
     conn = plugin_db(PLUGIN_ID, "state.db")
-
-    def has_turn_id():
-        return any(row[1] == "turn_id" for row in conn.execute("PRAGMA table_info(turn_window)"))
-
     try:
         conn.executescript(_SCHEMA)
-        if not has_turn_id():
-            with conn:
-                conn.execute("BEGIN IMMEDIATE")
-                if not has_turn_id():  # Another process may have migrated while we waited.
-                    conn.execute("ALTER TABLE turn_window ADD COLUMN turn_id TEXT NOT NULL DEFAULT ''")
+        _migrate_db(conn)
     except BaseException:
         conn.close()
         raise
@@ -162,6 +199,8 @@ def get_fast(session_id: str) -> str:
 
 
 def set_fast(session_id: str, value: str) -> None:
+    if not isinstance(session_id, str) or not session_id.strip():
+        raise ValueError("session_id must be a non-empty string")
     if value not in FAST_MODES:
         raise ValueError(f"fast mode must be one of {', '.join(FAST_MODES)}")
     conn = _db()
@@ -229,14 +268,57 @@ def wants_priority(
     return False
 
 
-def record_tier(session_id: str, requested: str | None, served: str | None) -> None:
+def _norm_requested(value: Any) -> str:
+    if not isinstance(value, str):
+        return "none"
+    norm = value.strip().lower()
+    return norm or "none"
+
+
+def _encode_served(value: Any) -> str:
+    if not isinstance(value, str):
+        return UNKNOWN_TIER
+    norm = value.strip().lower()
+    if not norm:
+        return UNKNOWN_TIER
+    if norm == UNKNOWN_TIER or norm.startswith(_LITERAL_PREFIX):
+        return _LITERAL_PREFIX + norm
+    return norm
+
+
+def _norm_stored_served(value: Any) -> str:
+    if not isinstance(value, str):
+        return UNKNOWN_TIER
+    if value == UNKNOWN_TIER:
+        return UNKNOWN_TIER
+    norm = value.strip().lower()
+    if not norm:
+        return UNKNOWN_TIER
+    if norm.startswith(_LITERAL_PREFIX):
+        return norm
+    return _encode_served(norm)
+
+
+def format_served_tier(tier: str) -> str:
+    """Human-readable label for a stored ``served`` tier token."""
+    if tier == UNKNOWN_TIER:
+        return "none"
+    if tier.startswith(_LITERAL_PREFIX):
+        return tier[len(_LITERAL_PREFIX) :]
+    return tier
+
+
+def record_tier(session_id: str, requested: Any, served: Any) -> None:
+    sid = session_id if isinstance(session_id, str) else ""
+    req_tier = _norm_requested(requested)
+    served_tier = _encode_served(served)
     conn = _db()
     try:
         with conn:
             conn.execute(
                 "INSERT INTO tier_counts(session_id, requested, served, n, last_at) VALUES (?, ?, ?, 1, ?) "
                 "ON CONFLICT(session_id, requested, served) DO UPDATE SET n = n + 1, last_at = excluded.last_at",
-                (session_id or "", requested or "none", served or UNKNOWN_TIER, time.time()),
+                (sid, req_tier, served_tier, time.time()),
             )
     finally:
         conn.close()
@@ -254,20 +336,25 @@ def tier_summary(session_id: str | None = None) -> dict[str, Any]:
             rows = conn.execute(
                 "SELECT requested, served, n, last_at FROM tier_counts WHERE session_id = ?", (session_id,)
             ).fetchall()
-            last = conn.execute(
-                "SELECT requested, served, last_at FROM tier_counts WHERE session_id = ? ORDER BY last_at DESC LIMIT 1",
-                (session_id,),
-            ).fetchone()
         else:
             rows = conn.execute(
                 "SELECT requested, served, SUM(n), MAX(last_at) FROM tier_counts GROUP BY requested, served"
             ).fetchall()
-            last = conn.execute(
-                "SELECT requested, served, last_at FROM tier_counts ORDER BY last_at DESC LIMIT 1"
-            ).fetchone()
     finally:
         conn.close()
-    counts = [{"requested": r, "served": s, "n": int(n)} for r, s, n, _ in rows]
+    buckets: dict[tuple[str, str], list[Any]] = {}
+    for raw_req, raw_served, n, last_at in rows:
+        key = (_norm_requested(raw_req), _norm_stored_served(raw_served))
+        count = int(n)
+        ts = float(last_at)
+        if key in buckets:
+            buckets[key][0] += count
+            if ts > buckets[key][1]:
+                buckets[key][1] = ts
+        else:
+            buckets[key] = [count, ts]
+    counts = [{"requested": r, "served": s, "n": n} for (r, s), (n, _) in buckets.items()]
+    last_item = max(buckets.items(), key=lambda item: (item[1][1], item[0][0], item[0][1])) if buckets else None
     asked = [c for c in counts if c["requested"] == PRIORITY]
     reported = sum(c["n"] for c in asked if c["served"] == PRIORITY)
     unreported = sum(c["n"] for c in asked if c["served"] == UNKNOWN_TIER)
@@ -280,7 +367,9 @@ def tier_summary(session_id: str | None = None) -> dict[str, Any]:
         "priority_reported_by_tier": {
             s: sum(c["n"] for c in asked if c["served"] == s) for s in sorted({c["served"] for c in asked})
         },
-        "last": {"requested": last[0], "served": last[1], "at": last[2]} if last else None,
+        "last": (
+            {"requested": last_item[0][0], "served": last_item[0][1], "at": last_item[1][1]} if last_item else None
+        ),
     }
 
 
@@ -297,10 +386,15 @@ def log_redeem(account_alias: str, ok: bool, detail: str) -> None:
 
 
 def redeem_history(limit: int = 20) -> list[dict[str, Any]]:
+    if isinstance(limit, bool) or not isinstance(limit, int):
+        raise TypeError("limit must be an int")
+    if limit <= 0:
+        return []
+    capped = min(limit, _MAX_REDEEM_HISTORY)
     conn = _db()
     try:
         rows = conn.execute(
-            "SELECT at, account_alias, ok, detail FROM redeem_log ORDER BY id DESC LIMIT ?", (limit,)
+            "SELECT at, account_alias, ok, detail FROM redeem_log ORDER BY id DESC LIMIT ?", (capped,)
         ).fetchall()
     finally:
         conn.close()

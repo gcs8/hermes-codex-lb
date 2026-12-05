@@ -47,7 +47,8 @@ def api(tmp_path, monkeypatch):
     )
     app = FastAPI()
     app.include_router(mod.router, prefix="/api/plugins/codex-lb")
-    return TestClient(app), core, cfg
+    with TestClient(app) as client:
+        yield client, core, cfg
 
 
 def test_status_and_usage(api, monkeypatch):
@@ -61,9 +62,15 @@ def test_status_and_usage(api, monkeypatch):
     assert client.get("/api/plugins/codex-lb/usage").json()["pool_remaining_percent"]["primary"] == 50.0
 
 
-def test_unconfigured_status(api, monkeypatch):
+def test_unconfigured_status(api):
     client, core, cfg = api
     cfg["base_urls"] = []
+    assert client.get("/api/plugins/codex-lb/status").json()["configured"] is False
+
+
+def test_status_unconfigured_when_api_key_empty(api, monkeypatch):
+    client, core, _ = api
+    monkeypatch.setattr(core, "api_key", lambda: "")
     assert client.get("/api/plugins/codex-lb/status").json()["configured"] is False
 
 
@@ -355,3 +362,39 @@ def test_usage_preserves_limit_precedence(api, monkeypatch, limits, expected):
     assert response.status_code == 200
     assert response.json()["limits"] == expected
     assert response.json()["pool_remaining_percent"] == {"primary": None, "secondary": None}
+
+
+def test_redeem_success_unknown_and_upstream_error(api, monkeypatch):
+    client, core, cfg = api
+    cfg["mode"] = "read_write"
+
+    # 200 success path
+    monkeypatch.setattr(core, "_request", lambda method, path, body=None: {"code": "ok", "windows_reset": 1})
+    ok = client.post("/api/plugins/codex-lb/reset-credits/redeem", json={"account_id": "a", "redeem_id": "r"})
+    assert ok.status_code == 200
+    assert ok.json() == {
+        "account": "so…@account.test",
+        "result": {"code": "ok", "windows_reset": 1},
+        "audit_logged": True,
+    }
+
+    credits = client.get("/api/plugins/codex-lb/reset-credits").json()
+    assert credits["can_redeem"] is True
+    assert len(credits["history"]) == 1 and credits["history"][0]["ok"] is True
+
+    # 404 unknown credit
+    missing = client.post("/api/plugins/codex-lb/reset-credits/redeem", json={"account_id": "a", "redeem_id": "nope"})
+    assert missing.status_code == 404
+
+    # 502 upstream failure on POST
+    def post_fail(method, path, body=None):
+        raise core.CodexLbError("codex-lb answered HTTP 500 for /reset-credit", 500)
+
+    monkeypatch.setattr(core, "_request", post_fail)
+    err = client.post("/api/plugins/codex-lb/reset-credits/redeem", json={"account_id": "a", "redeem_id": "r"})
+    assert err.status_code == 502 and "HTTP 500" in err.json()["detail"]
+
+    # 502 upstream failure on GET /reset-credits
+    monkeypatch.setattr(core, "reset_credits", lambda: (_ for _ in ()).throw(core.CodexLbError("unreachable")))
+    credits_err = client.get("/api/plugins/codex-lb/reset-credits")
+    assert credits_err.status_code == 502

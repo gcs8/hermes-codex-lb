@@ -3,7 +3,7 @@ request and read the served tier back, in every runtime Hermes Desktop uses?
 
 Runtimes: CLI one-shot, tui_gateway in-process, tui_gateway with dashboard.turn_isolation
 (compute-host child). The fake server echoes ``service_tier="default"`` on every response,
-the way codex-lb 1.25.0-beta.9 downgrades priority requests.
+matching how the ChatGPT subscription backend reports default on priority requests.
 """
 
 from __future__ import annotations
@@ -80,8 +80,10 @@ def _home(tmp_path, base_url: str, *, isolation: bool) -> tuple[Home, object]:
     pdir.mkdir(parents=True, exist_ok=True)
     (pdir / "plugin.yaml").write_text(
         f"name: {PLUGIN}\nversion: 0.0.1\ndescription: probe\n"
-        "provides_middleware: [llm_request, llm_execution]\nprovides_commands: [lbprobe]\n",
-        encoding="utf-8")
+        "provides_middleware: [llm_request, llm_execution]\n"
+        "provides_commands: [lbprobe]\n",
+        encoding="utf-8",
+    )
     (pdir / "__init__.py").write_text(_PLUGIN_SRC.format(log=str(log)), encoding="utf-8")
     return h, log
 
@@ -100,36 +102,67 @@ def _report(name, srv, log, extra=""):
     return recs, tiers
 
 
+def _wait_idle(gw: TuiGateway, sid: str, after: int) -> None:
+    gw.wait_event(
+        lambda e: (
+            e.get("type") == "session.info"
+            and e.get("session_id") == sid
+            and (e.get("payload") or {}).get("running") is False
+        ),
+        60,
+        after,
+    )
+
+
 def test_cli_oneshot(tmp_path):
     with FakeResponsesServer([Turn([Message("CLI-OK")])]) as srv:
         h, log = _home(tmp_path, srv.base_url, isolation=False)
         run = oneshot(h, "hello")
         recs, tiers = _report("cli", srv, log, run.stdout[-200:])
     assert "CLI-OK" in run.stdout, run.describe()
-    assert tiers and tiers[0] == "priority"
-    assert any(r["ev"] == "exec" for r in recs)
+    assert tiers == ["priority"]
+    req_recs = [r for r in recs if r["ev"] == "request"]
+    exec_recs = [r for r in recs if r["ev"] == "exec"]
+    assert len(req_recs) == 1 and len(exec_recs) == 1, recs
+    assert exec_recs[0]["served"] == "default"
+    assert req_recs[0]["session_id"] and req_recs[0]["session_id"] == exec_recs[0]["session_id"]
 
 
-@pytest.mark.parametrize("isolation,slash", [(False, True), (True, False), (True, True)],
-                         ids=["inproc-slash", "iso-noslash", "iso-slash"])
+@pytest.mark.parametrize(
+    "isolation,slash",
+    [(False, True), (True, False), (True, True)],
+    ids=["inproc-slash", "iso-noslash", "iso-slash"],
+)
 def test_tui_gateway(tmp_path, isolation, slash):
-    import time
     with FakeResponsesServer([Turn([Message("TUI-OK")]), Turn([Message("TUI-TWO")])]) as srv:
         h, log = _home(tmp_path, srv.base_url, isolation=isolation)
         gw = TuiGateway(h)
         info = {}
+        sid = ""
+        stored_session_id = ""
         try:
-            sid = gw.call("session.create", {"cols": 120})["session_id"]
+            created = gw.call("session.create", {"cols": 120})
+            sid = created["session_id"]
+            stored_session_id = created["stored_session_id"]
+            t1_start = len(gw.events)
             info["t1"] = gw.turn(sid, "hello")
+            # Ensure the parent gateway reports idle via session.info before the next submit.
+            _wait_idle(gw, sid, t1_start)
             if slash:
                 info["cmd"] = gw.call("slash.exec", {"session_id": sid, "command": "/lbprobe x"})
-            time.sleep(1.5)
+            t2_start = len(gw.events)
             r2 = gw.call("prompt.submit", {"session_id": sid, "text": "again"})
             info["submit2"] = r2
-            gw.wait_event(
-                lambda e: e.get("type") == "message.complete" and e.get("session_id") == sid
-                and "TUI-TWO" in json.dumps(e), 90
+            done2 = gw.wait_event(
+                lambda e: (
+                    e.get("type") == "message.complete"
+                    and e.get("session_id") == sid
+                    and "TUI-TWO" in json.dumps(e)
+                ),
+                90,
+                t2_start,
             )
+            _wait_idle(gw, sid, done2["_i"] + 1)
             info["t2"] = "ok"
         except Exception as exc:
             info["error"] = str(exc)[:600]
@@ -137,3 +170,18 @@ def test_tui_gateway(tmp_path, isolation, slash):
             gw.close()
         recs, tiers = _report(f"tui iso={isolation} slash={slash}", srv, log, json.dumps(info))
     assert "error" not in info, info
+    assert tiers == ["priority", "priority"], (tiers, info)
+    req_recs = [r for r in recs if r["ev"] == "request"]
+    exec_recs = [r for r in recs if r["ev"] == "exec"]
+    assert len(req_recs) == 2 and len(exec_recs) == 2, recs
+    assert all(r["tier_req"] == "priority" and r["served"] == "default" for r in exec_recs), exec_recs
+    assert stored_session_id
+    assert all(r["session_id"] == stored_session_id for r in req_recs + exec_recs), (stored_session_id, recs)
+    if isolation:
+        assert all(r["child"] == "1" for r in req_recs + exec_recs), recs
+    if slash:
+        cmd_recs = [r for r in recs if r["ev"] == "command"]
+        assert len(cmd_recs) == 1, recs
+        assert cmd_recs[0]["HERMES_SESSION_ID"] == stored_session_id, (stored_session_id, cmd_recs)
+        if isolation:
+            assert cmd_recs[0]["child"] is None and cmd_recs[0]["pid"] != req_recs[0]["pid"], recs
