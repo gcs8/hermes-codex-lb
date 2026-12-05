@@ -38,7 +38,11 @@ async function harness(overrides = {}) {
   const modules = new Map()
   for (const [name, exports] of Object.entries({
     '@hermes/plugin-sdk': sdk,
-    react: { useState: initial => [initial, () => {}] },
+    react: {
+      useEffect: () => {},
+      useRef: initial => ({ current: initial }),
+      useState: initial => [initial, () => {}]
+    },
     'react/jsx-runtime': { jsx, jsxs: jsx }
   })) {
     modules.set(name, new SyntheticModule(Object.keys(exports), function () {
