@@ -2000,66 +2000,53 @@ def test_db_schema_heals_on_dropped_table_and_same_inode_wal_recreate(tmp_path, 
 def test_tier_summary_global_last_tie_breaking_matches_origin_main(plugin):
     core = plugin.core
 
-    # Reference DB reproducing unindexed table & ORDER BY last_at DESC LIMIT 1
-    ref = sqlite3.connect(":memory:")
-    ref.executescript(
-        "CREATE TABLE tier_counts ("
-        "session_id TEXT NOT NULL, requested TEXT NOT NULL, served TEXT NOT NULL, "
-        "n INTEGER NOT NULL DEFAULT 0, last_at REAL NOT NULL, "
-        "PRIMARY KEY (session_id, requested, served));"
-    )
-    try:
-        cases = [
-            [("s1", "priority", "priority", 1, 10.0), ("s2", "none", "default", 1, 10.0)],
-            [("s2", "none", "default", 1, 10.0), ("s1", "priority", "priority", 1, 10.0)],
-            [
-                ("s0", "priority", "priority", 1, 5.0),
-                ("s3", "priority", "priority", 1, 10.0),
-                ("s2", "none", "default", 1, 10.0),
-            ],
-            [
-                ("s0", "priority", "priority", 1, 5.0),
-                ("s2", "none", "default", 1, 10.0),
-                ("s3", "priority", "priority", 1, 10.0),
-            ],
-            [("s1", "priority", "priority", 1, 10.0), ("s1", "none", "default", 1, 10.0)],
-        ]
-        for rows in cases:
-            conn = core._db()
-            try:
-                with conn:
-                    conn.execute("DELETE FROM tier_counts")
-                    conn.executemany(
-                        "INSERT INTO tier_counts(session_id, requested, served, n, last_at) VALUES (?, ?, ?, ?, ?)",
-                        rows,
-                    )
-            finally:
-                conn.close()
+    def _expected_last(rows, session_filter=None):
+        buckets = {}
+        for sid, raw_req, raw_served, _n, last_at in rows:
+            if session_filter is not None and sid != session_filter:
+                continue
+            key = (core._norm_requested(raw_req), core._norm_stored_served(raw_served))
+            ts = float(last_at)
+            if key in buckets:
+                buckets[key] = max(buckets[key], ts)
+            else:
+                buckets[key] = ts
+        if not buckets:
+            return None
+        (req, srv), ts = max(buckets.items(), key=lambda item: (item[1], item[0][0], item[0][1]))
+        return {"requested": req, "served": srv, "at": ts}
 
-            with ref:
-                ref.execute("DELETE FROM tier_counts")
-                ref.executemany(
+    cases = [
+        [("s1", "priority", "priority", 1, 10.0), ("s2", "none", "default", 1, 10.0)],
+        [("s2", "none", "default", 1, 10.0), ("s1", "priority", "priority", 1, 10.0)],
+        [
+            ("s0", "priority", "priority", 1, 5.0),
+            ("s3", "priority", "priority", 1, 10.0),
+            ("s2", "none", "default", 1, 10.0),
+        ],
+        [
+            ("s0", "priority", "priority", 1, 5.0),
+            ("s2", "none", "default", 1, 10.0),
+            ("s3", "priority", "priority", 1, 10.0),
+        ],
+        [("s1", "priority", "priority", 1, 10.0), ("s1", "none", "default", 1, 10.0)],
+        [("s1", "none", "default", 1, 10.0), ("s1", "priority", "priority", 1, 10.0)],
+        [("s1", "none", "default", 1, 10.0), ("s1", "PRIORITY", "PRIORITY", 1, 10.0)],
+    ]
+    for rows in cases:
+        conn = core._db()
+        try:
+            with conn:
+                conn.execute("DELETE FROM tier_counts")
+                conn.executemany(
                     "INSERT INTO tier_counts(session_id, requested, served, n, last_at) VALUES (?, ?, ?, ?, ?)",
                     rows,
                 )
+        finally:
+            conn.close()
 
-            ref_global = ref.execute(
-                "SELECT requested, served, last_at FROM tier_counts ORDER BY last_at DESC LIMIT 1"
-            ).fetchone()
-            assert core.tier_summary()["last"] == {
-                "requested": ref_global[0],
-                "served": ref_global[1],
-                "at": ref_global[2],
-            }
-
-            ref_s1 = ref.execute(
-                "SELECT requested, served, last_at FROM tier_counts WHERE session_id = ? ORDER BY last_at DESC LIMIT 1",
-                ("s1",),
-            ).fetchone()
-            expected_s1 = {"requested": ref_s1[0], "served": ref_s1[1], "at": ref_s1[2]} if ref_s1 else None
-            assert core.tier_summary("s1")["last"] == expected_s1
-    finally:
-        ref.close()
+        assert core.tier_summary()["last"] == _expected_last(rows)
+        assert core.tier_summary("s1")["last"] == _expected_last(rows, session_filter="s1")
 
 
 def test_middleware_empty_base_url_short_circuits_before_settings(tmp_path, monkeypatch):
@@ -2412,3 +2399,109 @@ def test_db_schema_heals_restored_wal_db_reusing_cached_schema_version(tmp_path,
         assert ddl_runs == 3
     finally:
         _unload_package()
+
+
+def test_turn_window_pruning_preserves_turn_id_and_guards_missing_mid_turn_row(plugin):
+    core = plugin.core
+    core.set_fast("s-long", "auto")
+    core.set_fast("s-anon", "auto")
+    core.set_fast("s-other", "auto")
+    core.set_fast("s-missing", "auto")
+
+    # Missing row with turn_id never opens a window mid-turn (api_call_count != 1)
+    assert core.wants_priority("s-missing", api_call_count=3, now=1000.0, turn_id="t-mid") is False
+    assert core.wants_priority("s-missing", api_call_count=True, now=1000.0, turn_id="t-mid") is False
+
+    # Turn A opens at t=1000 and expires at t=1061; anonymous session also opened at t=900
+    assert core.wants_priority("s-anon", api_call_count=1, now=900.0) is True
+    assert core.wants_priority("s-long", api_call_count=1, now=1000.0, turn_id="tA") is True
+    assert core.wants_priority("s-long", api_call_count=2, now=1061.0, turn_id="tA") is False
+
+    # Another session opens at t=1601 (> 600s after t=1000): anonymous row is pruned,
+    # while s-long's turn_id="tA" row is preserved within the 24h retention horizon.
+    assert core.wants_priority("s-other", api_call_count=1, now=1601.0, turn_id="tOther") is True
+    with closing(core._db()) as conn:
+        rows = dict(conn.execute("SELECT session_id, turn_id FROM turn_window").fetchall())
+    assert "s-anon" not in rows
+    assert rows["s-long"] == "tA"
+    assert rows["s-other"] == "tOther"
+
+    # At t=1602, neither a mid-turn call (3) nor a call-1 retry reopens tA's priority window
+    assert core.wants_priority("s-long", api_call_count=3, now=1602.0, turn_id="tA") is False
+    assert core.wants_priority("s-long", api_call_count=1, now=1602.0, turn_id="tA") is False
+
+    # After 25 hours (> 24h retention), another write prunes s-long's ancient turn_id row
+    later = 1000.0 + 25 * 3600.0
+    assert core.wants_priority("s-other", api_call_count=1, now=later, turn_id="tOther2") is True
+    with closing(core._db()) as conn:
+        remaining = {row[0] for row in conn.execute("SELECT session_id FROM turn_window").fetchall()}
+    assert "s-long" not in remaining
+
+    # Even after s-long's row was pruned, a mid-turn call (api_call_count=3) still does not reopen
+    assert core.wants_priority("s-long", api_call_count=3, now=later + 1.0, turn_id="tA") is False
+
+
+def test_turn_window_prunes_ancient_turn_id_rows_in_bounded_batches(plugin):
+    core = plugin.core
+    batch = core._TURN_WINDOW_PRUNE_BATCH
+    extra = 40
+    total_ancient = batch + extra
+    now = 200_000.0
+    ancient_base = now - core._TURN_ID_RETENTION_SECONDS - 5000.0
+    recent_turn_ts = now - core._TURN_WINDOW_PRUNE_AGE - 500.0  # > 600s old, < 24h old
+
+    with closing(core._db()) as conn, conn:
+        conn.executemany(
+            "INSERT INTO turn_window(session_id, opened_at, turn_id) VALUES (?, ?, ?)",
+            [
+                *[(f"old-turn-{i:04d}", ancient_base + i * 0.01, f"t-{i}") for i in range(total_ancient)],
+                ("recent-turn", recent_turn_ts, "t-recent"),
+            ],
+        )
+
+    core.set_fast("trig-a", "auto")
+    core.set_fast("trig-b", "auto")
+
+    assert core.wants_priority("trig-a", api_call_count=1, now=now, turn_id="t-trig-a") is True
+    with closing(core._db()) as conn:
+        remaining = {row[0] for row in conn.execute("SELECT session_id FROM turn_window").fetchall()}
+    assert len(remaining) == extra + 2  # 40 remaining ancient + recent-turn + trig-a
+    assert {"recent-turn", "trig-a"} <= remaining
+    assert "old-turn-0000" not in remaining
+    assert f"old-turn-{batch - 1:04d}" not in remaining
+    assert f"old-turn-{batch:04d}" in remaining
+
+    assert core.wants_priority("trig-b", api_call_count=1, now=now + 1.0, turn_id="t-trig-b") is True
+    with closing(core._db()) as conn:
+        remaining_after = {row[0] for row in conn.execute("SELECT session_id FROM turn_window").fetchall()}
+    assert remaining_after == {"recent-turn", "trig-a", "trig-b"}
+
+
+def test_tier_summary_tied_timestamp_prefers_priority_over_none_for_session_and_global(plugin):
+    core = plugin.core
+    with closing(core._db()) as conn, conn:
+        conn.executemany(
+            "INSERT INTO tier_counts(session_id, requested, served, n, last_at) VALUES (?, ?, ?, ?, ?)",
+            [
+                ("s1", "none", "default", 1, 100.0),
+                ("s1", "priority", "priority", 1, 100.0),
+            ],
+        )
+
+    expected = {"requested": "priority", "served": "priority", "at": 100.0}
+    assert core.tier_summary("s1")["last"] == expected
+    assert core.tier_summary()["last"] == expected
+
+    with closing(core._db()) as conn, conn:
+        conn.execute("DELETE FROM tier_counts")
+        conn.executemany(
+            "INSERT INTO tier_counts(session_id, requested, served, n, last_at) VALUES (?, ?, ?, ?, ?)",
+            [
+                ("s1", "none", "default", 1, 200.0),
+                ("s2", "priority", "priority", 1, 200.0),
+            ],
+        )
+
+    assert core.tier_summary()["last"] == {"requested": "priority", "served": "priority", "at": 200.0}
+    assert core.tier_summary("s1")["last"] == {"requested": "none", "served": "default", "at": 200.0}
+    assert core.tier_summary("s2")["last"] == {"requested": "priority", "served": "priority", "at": 200.0}

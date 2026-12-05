@@ -43,6 +43,7 @@ MAX_CREDIT_ID_LENGTH = 256
 _SETTINGS_CACHE_MAX = 32
 _DB_INIT_CACHE_MAX = 32
 _TURN_WINDOW_PRUNE_AGE = AUTO_WINDOW_SECONDS * 10
+_TURN_ID_RETENTION_SECONDS = 24 * 3600
 _TURN_WINDOW_PRUNE_BATCH = 256
 _ENV_REF_RE = re.compile(r"\$\{([^}]+)\}")
 _NON_ENV_SOURCE_RE = re.compile(r"^[a-z][a-z0-9_-]*:")
@@ -492,6 +493,10 @@ def set_fast(session_id: str, value: str) -> None:
         conn.close()
 
 
+def _is_first_call(api_call_count: Any) -> bool:
+    return isinstance(api_call_count, int) and not isinstance(api_call_count, bool) and api_call_count == 1
+
+
 def _auto_window_open(
     session_id: str,
     api_call_count: Any,
@@ -502,7 +507,7 @@ def _auto_window_open(
     """Keep the current turn's original opening time. Without a turn ID, call one
     can start a new window after expiry, but cannot extend a recent window."""
     turn = turn_id if isinstance(turn_id, str) else ""
-    first_call = isinstance(api_call_count, int) and not isinstance(api_call_count, bool) and api_call_count == 1
+    first_call = _is_first_call(api_call_count)
     owned = conn is None
     if owned:
         conn = _db()
@@ -512,7 +517,7 @@ def _auto_window_open(
         elapsed = now - row[0] if row else None
         active = elapsed is not None and 0 <= elapsed < AUTO_WINDOW_SECONDS
         if turn:
-            should_open = row is None or row[1] != turn
+            should_open = first_call if row is None else row[1] != turn
         else:
             should_open = first_call and (elapsed is None or elapsed >= AUTO_WINDOW_SECONDS)
         return active, should_open
@@ -535,10 +540,15 @@ def _auto_window_open(
                 "ON CONFLICT(session_id) DO UPDATE SET opened_at = excluded.opened_at, turn_id = excluded.turn_id",
                 (session_id, now, turn),
             )
+            anon_cutoff = now - _TURN_WINDOW_PRUNE_AGE
+            turn_cutoff = now - _TURN_ID_RETENTION_SECONDS
             conn.execute(
                 "DELETE FROM turn_window WHERE session_id IN ("
-                "SELECT session_id FROM turn_window WHERE opened_at < ? ORDER BY opened_at LIMIT ?)",
-                (now - _TURN_WINDOW_PRUNE_AGE, _TURN_WINDOW_PRUNE_BATCH),
+                "SELECT session_id FROM turn_window "
+                "WHERE opened_at < ? "
+                "AND ((turn_id = '' AND opened_at < ?) OR (turn_id != '' AND opened_at < ?)) "
+                "ORDER BY opened_at LIMIT ?)",
+                (max(anon_cutoff, turn_cutoff), anon_cutoff, turn_cutoff, _TURN_WINDOW_PRUNE_BATCH),
             )
             return True
     finally:
@@ -647,52 +657,27 @@ def tier_summary(session_id: str | None = None) -> dict[str, Any]:
     try:
         if session_id is not None:
             rows = conn.execute(
-                "SELECT requested, served, n, last_at FROM tier_counts "
-                "WHERE session_id = ? ORDER BY requested, served",
-                (session_id,),
+                "SELECT requested, served, n, last_at FROM tier_counts WHERE session_id = ?", (session_id,)
             ).fetchall()
-            buckets: dict[tuple[str, str], int] = {}
-            for raw_req, raw_served, n, _ in rows:
-                key = (_norm_requested(raw_req), _norm_stored_served(raw_served))
-                buckets[key] = buckets.get(key, 0) + int(n)
-            last_row = max(rows, key=lambda r: float(r[3])) if rows else None
-            last = (
-                {
-                    "requested": _norm_requested(last_row[0]),
-                    "served": _norm_stored_served(last_row[1]),
-                    "at": float(last_row[3]),
-                }
-                if last_row
-                else None
-            )
         else:
             rows = conn.execute(
-                "SELECT g.requested, g.served, g.total_n, l.requested, l.served, l.last_at "
-                "FROM ("
-                "  SELECT requested, served, SUM(n) AS total_n "
-                "  FROM tier_counts GROUP BY requested, served"
-                ") g "
-                "JOIN ("
-                "  SELECT requested, served, last_at "
-                "  FROM tier_counts ORDER BY last_at DESC, rowid ASC LIMIT 1"
-                ") l"
+                "SELECT requested, served, SUM(n), MAX(last_at) FROM tier_counts GROUP BY requested, served"
             ).fetchall()
-            buckets = {}
-            for raw_req, raw_served, n, _, _, _ in rows:
-                key = (_norm_requested(raw_req), _norm_stored_served(raw_served))
-                buckets[key] = buckets.get(key, 0) + int(n)
-            last = (
-                {
-                    "requested": _norm_requested(rows[0][3]),
-                    "served": _norm_stored_served(rows[0][4]),
-                    "at": float(rows[0][5]),
-                }
-                if rows
-                else None
-            )
     finally:
         conn.close()
-    counts = [{"requested": r, "served": s, "n": n} for (r, s), n in buckets.items()]
+    buckets: dict[tuple[str, str], list[Any]] = {}
+    for raw_req, raw_served, n, last_at in rows:
+        key = (_norm_requested(raw_req), _norm_stored_served(raw_served))
+        count = int(n)
+        ts = float(last_at)
+        if key in buckets:
+            buckets[key][0] += count
+            if ts > buckets[key][1]:
+                buckets[key][1] = ts
+        else:
+            buckets[key] = [count, ts]
+    counts = [{"requested": r, "served": s, "n": n} for (r, s), (n, _) in buckets.items()]
+    last_item = max(buckets.items(), key=lambda item: (item[1][1], item[0][0], item[0][1])) if buckets else None
     asked = [c for c in counts if c["requested"] == PRIORITY]
     reported = sum(c["n"] for c in asked if c["served"] == PRIORITY)
     unreported = sum(c["n"] for c in asked if c["served"] == UNKNOWN_TIER)
@@ -705,7 +690,9 @@ def tier_summary(session_id: str | None = None) -> dict[str, Any]:
         "priority_reported_by_tier": {
             s: sum(c["n"] for c in asked if c["served"] == s) for s in sorted({c["served"] for c in asked})
         },
-        "last": last,
+        "last": (
+            {"requested": last_item[0][0], "served": last_item[0][1], "at": last_item[1][1]} if last_item else None
+        ),
     }
 
 
