@@ -25,6 +25,10 @@ if [[ ! -v HERMES_SRC ]]; then
   SRC="$WORK/shim"
   mkdir -p "$SRC/plugins" "$SRC/gateway" "$SRC/hermes_cli"
   touch "$SRC/plugins/__init__.py" "$SRC/gateway/__init__.py" "$SRC/hermes_cli/__init__.py"
+  cat > "$SRC/hermes_cli/config.py" <<'PY'
+def load_config_readonly():
+    return {}
+PY
   cat > "$SRC/hermes_constants.py" <<'PY'
 import os
 from pathlib import Path

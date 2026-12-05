@@ -46,7 +46,9 @@ def settings() -> dict[str, Any]:
     """``plugins.entries.codex-lb.settings`` from the active profile (read-only view)."""
     from hermes_cli.config import load_config_readonly
 
-    entries = ((load_config_readonly() or {}).get("plugins") or {}).get("entries") or {}
+    config = load_config_readonly()
+    plugins = config.get("plugins") if isinstance(config, Mapping) else None
+    entries = plugins.get("entries") if isinstance(plugins, Mapping) else None
     entry = entries.get(PLUGIN_ID) if isinstance(entries, Mapping) else None
     value = entry.get("settings") if isinstance(entry, Mapping) else None
     return dict(value) if isinstance(value, Mapping) else {}
@@ -81,10 +83,10 @@ def _norm_url(url: Any) -> str:
 
 
 def base_urls(cfg: Mapping[str, Any] | None = None) -> list[str]:
-    raw = (cfg if cfg is not None else settings()).get("base_urls") or []
+    raw = (cfg if cfg is not None else settings()).get("base_urls")
     if isinstance(raw, str):
         raw = [raw]
-    if not isinstance(raw, (list, tuple)):
+    elif not isinstance(raw, (list, tuple, set)):
         return []
     return [u for u in (_norm_url(x) for x in raw) if u]
 
@@ -120,7 +122,7 @@ CREATE TABLE IF NOT EXISTS tier_counts (
     n INTEGER NOT NULL DEFAULT 0, last_at REAL NOT NULL,
     PRIMARY KEY (session_id, requested, served));
 CREATE TABLE IF NOT EXISTS turn_window (
-    session_id TEXT PRIMARY KEY, opened_at REAL NOT NULL);
+    session_id TEXT PRIMARY KEY, opened_at REAL NOT NULL, turn_id TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS redeem_log (
     id INTEGER PRIMARY KEY AUTOINCREMENT, at REAL NOT NULL, account_alias TEXT NOT NULL,
     ok INTEGER NOT NULL, detail TEXT NOT NULL);
@@ -131,7 +133,20 @@ def _db():
     from plugins.plugin_storage import plugin_db
 
     conn = plugin_db(PLUGIN_ID, "state.db")
-    conn.executescript(_SCHEMA)
+
+    def has_turn_id():
+        return any(row[1] == "turn_id" for row in conn.execute("PRAGMA table_info(turn_window)"))
+
+    try:
+        conn.executescript(_SCHEMA)
+        if not has_turn_id():
+            with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                if not has_turn_id():  # Another process may have migrated while we waited.
+                    conn.execute("ALTER TABLE turn_window ADD COLUMN turn_id TEXT NOT NULL DEFAULT ''")
+    except BaseException:
+        conn.close()
+        raise
     return conn
 
 
@@ -157,35 +172,60 @@ def set_fast(session_id: str, value: str) -> None:
                 "ON CONFLICT(session_id) DO UPDATE SET mode = excluded.mode, updated_at = excluded.updated_at",
                 (session_id, value, time.time()),
             )
+            if value == "off":
+                conn.execute("DELETE FROM turn_window WHERE session_id = ?", (session_id,))
     finally:
         conn.close()
 
 
-def _auto_window_open(session_id: str, api_call_count: Any, now: float) -> bool:
-    """``auto``: the first request of each user turn opens a window; later requests in the
-    window stay fast (same contract as Hermes core's ``/fast auto``)."""
+def _auto_window_open(session_id: str, api_call_count: Any, now: float, turn_id: Any = None) -> bool:
+    """Keep the current turn's original opening time. Without a turn ID, call one
+    can start a new window after expiry, but cannot extend a recent window."""
+    turn = turn_id if isinstance(turn_id, str) else ""
+    first_call = isinstance(api_call_count, int) and not isinstance(api_call_count, bool) and api_call_count == 1
     conn = _db()
+
+    def window_state():
+        row = conn.execute("SELECT opened_at, turn_id FROM turn_window WHERE session_id = ?", (session_id,)).fetchone()
+        elapsed = now - row[0] if row else None
+        active = elapsed is not None and 0 <= elapsed < AUTO_WINDOW_SECONDS
+        if turn:
+            should_open = row is None or row[1] != turn
+        else:
+            should_open = first_call and (elapsed is None or elapsed >= AUTO_WINDOW_SECONDS)
+        return active, should_open
+
     try:
+        active, should_open = window_state()
+        if not should_open:
+            return active
         with conn:
-            if api_call_count == 1:
-                conn.execute(
-                    "INSERT INTO turn_window(session_id, opened_at) VALUES (?, ?) "
-                    "ON CONFLICT(session_id) DO UPDATE SET opened_at = excluded.opened_at",
-                    (session_id, now),
-                )
-                return True
-            row = conn.execute("SELECT opened_at FROM turn_window WHERE session_id = ?", (session_id,)).fetchone()
+            conn.execute("BEGIN IMMEDIATE")
+            # The command can switch modes between get_fast() and acquiring the lock.
+            mode_row = conn.execute("SELECT mode FROM fast_mode WHERE session_id = ?", (session_id,)).fetchone()
+            if mode_row and mode_row[0] in ("off", "on"):
+                return mode_row[0] == "on"
+            active, should_open = window_state()
+            if not should_open:
+                return active
+            conn.execute(
+                "INSERT INTO turn_window(session_id, opened_at, turn_id) VALUES (?, ?, ?) "
+                "ON CONFLICT(session_id) DO UPDATE SET opened_at = excluded.opened_at, turn_id = excluded.turn_id",
+                (session_id, now, turn),
+            )
+            return True
     finally:
         conn.close()
-    return bool(row) and now - float(row[0]) < AUTO_WINDOW_SECONDS
 
 
-def wants_priority(session_id: str, api_call_count: Any = None, now: float | None = None) -> bool:
+def wants_priority(
+    session_id: str, api_call_count: Any = None, now: float | None = None, *, turn_id: Any = None
+) -> bool:
     current = get_fast(session_id)
     if current == "on":
         return True
     if current == "auto" and session_id:
-        return _auto_window_open(session_id, api_call_count, time.time() if now is None else now)
+        return _auto_window_open(session_id, api_call_count, time.time() if now is None else now, turn_id)
     return False
 
 

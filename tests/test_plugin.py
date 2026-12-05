@@ -10,11 +10,13 @@ import importlib.util
 import io
 import json
 import os
+import sqlite3
 import sys
 import threading
 import types
 import urllib.error
 import urllib.request
+from contextlib import closing
 from contextvars import Context
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -97,6 +99,86 @@ def test_default_fast_applies_to_sessions_without_a_choice(plugin):
     assert plugin.core.wants_priority("fresh") is False
 
 
+@pytest.mark.parametrize("new_count", [1, 4])
+def test_auto_window_follows_turn_identity(plugin, monkeypatch, new_count):
+    plugin.core.set_fast("s1", "auto")
+    clock = Mock(side_effect=[1000, 1061, 1110, 1122, 1130])
+    monkeypatch.setattr(plugin.core, "time", types.SimpleNamespace(time=clock))
+    calls = [("a", 1), ("a", 1), ("a", 2), ("a", 3), ("b", new_count)]
+    tiers = []
+    for turn, count in calls:
+        result = plugin.mod._on_llm_request(_request(), BASE, "s1", count, turn_id=turn)
+        tiers.append(result and result["request"]["service_tier"])
+    assert tiers == ["priority", None, None, None, "priority"]
+
+
+def test_auto_window_clock_and_mode_changes(plugin):
+    core = plugin.core
+    core.set_fast("s1", "auto")
+    assert core.wants_priority("s1", 1, now=1000)
+    assert not core.wants_priority("s1", 2, now=999)
+    core.set_fast("s1", "off")
+    core.set_fast("s1", "auto")
+    assert not core.wants_priority("s1", 2, now=1001)
+
+
+@pytest.mark.parametrize("turn_id", [None, ""])
+def test_auto_without_turn_identity(plugin, turn_id):
+    core = plugin.core
+    core.set_fast("s1", "auto")
+    assert not core.wants_priority("s1", True, now=1000, turn_id=turn_id)
+    assert core.wants_priority("s1", 1, now=1000, turn_id=turn_id)
+    assert core.wants_priority("s1", 1, now=1059, turn_id=turn_id)
+    assert not core.wants_priority("s1", 2, now=1060, turn_id=turn_id)
+    assert core.wants_priority("s1", 1, now=1061, turn_id=turn_id)
+
+
+def test_existing_turn_window_migrates(plugin):
+    from plugins.plugin_storage import plugin_db
+
+    with closing(plugin_db(plugin.core.PLUGIN_ID, "state.db")) as conn, conn:
+        conn.execute("CREATE TABLE turn_window (session_id TEXT PRIMARY KEY, opened_at REAL NOT NULL)")
+        conn.execute("INSERT INTO turn_window VALUES ('s1', 1000)")
+    with closing(plugin.core._db()) as conn:
+        assert conn.execute("SELECT opened_at, turn_id FROM turn_window").fetchone() == (1000, "")
+    plugin.core.set_fast("s1", "auto")
+    assert plugin.core.wants_priority("s1", 2, now=1059)
+    assert plugin.core.wants_priority("s1", 2, now=1061, turn_id="new")
+
+
+def test_current_turn_can_be_checked_with_a_read_only_connection(plugin, monkeypatch):
+    core = plugin.core
+    core.set_fast("s1", "auto")
+    assert core.wants_priority("s1", 1, now=1000, turn_id="a")
+    open_db = core._db
+
+    def read_only_db():
+        conn = open_db()
+        conn.execute("PRAGMA query_only=ON")
+        return conn
+
+    monkeypatch.setattr(core, "_db", read_only_db)
+    assert core.wants_priority("s1", 1, now=1059, turn_id="a")
+    assert not core.wants_priority("s1", 1, now=1060, turn_id="a")
+
+
+def test_disabling_fast_during_request_clears_window(plugin, monkeypatch):
+    core = plugin.core
+    core.set_fast("s1", "auto")
+    get_fast = core.get_fast
+
+    def disable_after_read(session_id):
+        previous = get_fast(session_id)
+        core.set_fast(session_id, "off")
+        return previous
+
+    with monkeypatch.context() as patch:
+        patch.setattr(core, "get_fast", disable_after_read)
+        assert not core.wants_priority("s1", 1, now=1000, turn_id="a")
+    core.set_fast("s1", "auto")
+    assert not core.wants_priority("s1", 2, now=1001)
+
+
 def test_execution_records_served_tier(plugin):
     served = types.SimpleNamespace(service_tier="default")
     req = {**_request(), "service_tier": "priority"}
@@ -152,6 +234,67 @@ def test_lbfast_command(plugin, monkeypatch):
     assert plugin.core.get_fast("s9") == "on"
     assert "fast mode: on" in plugin.mod._lbfast("status")
     assert plugin.mod._lbfast("bogus").startswith("Usage:")
+
+
+@pytest.mark.parametrize("failure", [sqlite3.OperationalError, OSError])
+@pytest.mark.parametrize("source", ["settings", "_db"])
+def test_middleware_preserves_request_and_result_on_error(plugin, monkeypatch, failure, source):
+    broken = Mock(side_effect=failure())
+    monkeypatch.setattr(plugin.core, source, broken)
+    req = _request()
+    assert plugin.mod._on_llm_request(req, BASE, "s1") is None
+    next_call = Mock()
+    assert plugin.mod._on_llm_execution(req, next_call, BASE, "s1") is next_call.return_value
+    next_call.assert_called_once_with(req)
+    assert broken.call_count == 2
+
+
+@pytest.mark.parametrize("config", [
+    "bad",
+    {"plugins": "bad"},
+    {"plugins": {"entries": {"codex-lb": {"settings": {"base_urls": True}}}}},
+])
+def test_malformed_config_leaves_provider_alone(config, monkeypatch, tmp_path):
+    from hermes_cli import config as config_module
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setattr(config_module, "load_config_readonly", lambda: config)
+    mod = _load_package()
+    assert mod.lbcore.base_urls() == []
+    req = _request()
+    next_call = Mock()
+    assert mod._on_llm_request(req, BASE, "s1") is None
+    assert mod._on_llm_execution(req, next_call, BASE, "s1") is next_call.return_value
+    next_call.assert_called_once_with(req)
+    assert mod.lbcore.tier_summary("s1")["counts"] == []
+
+
+@pytest.mark.parametrize("value", [True, 1, {BASE: True}])
+def test_base_urls_rejects_invalid_shapes(plugin, value):
+    assert plugin.core.base_urls({"base_urls": value}) == []
+
+
+@pytest.mark.parametrize(("top", "extra", "expected"), [
+    (None, {"service_tier": "flex"}, "flex"),
+    ("priority", types.MappingProxyType({"service_tier": "flex"}), "flex"),
+    ("flex", {"service_tier": None}, "none"),
+    ("flex", "unused", "flex"),
+])
+def test_middleware_respects_requested_tier(plugin, top, extra, expected):
+    plugin.core.set_fast("s1", "on")
+    req = {**_request(), "service_tier": top, "extra_body": extra}
+    assert plugin.mod._on_llm_request(req, BASE, "s1") is None
+    plugin.mod._on_llm_execution(req, lambda r: object(), BASE, "s1")
+    assert plugin.core.tier_summary("s1")["last"]["requested"] == expected
+
+
+def test_lbfast_default_and_unavailable_storage(plugin, monkeypatch):
+    monkeypatch.setattr(plugin.mod, "_session_id", lambda: "s1")
+    assert "fast mode: off" in plugin.mod._lbfast()
+    assert plugin.mod._lbfast(17).startswith("Usage:")
+    monkeypatch.setattr(plugin.core, "_db", Mock(side_effect=sqlite3.OperationalError()))
+    assert "unavailable" in plugin.mod._lbfast()
+    assert "unavailable" in plugin.mod._lbfast("on")
 
 
 # ── codex-lb client against a local fake ─────────────────────────────────────────
