@@ -11,7 +11,9 @@ the event loop the dashboard and gateway share (gcs8/hermes-codex-lb#9).
 from __future__ import annotations
 
 import importlib.util
+import sqlite3
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 
 from fastapi import APIRouter, HTTPException
@@ -38,37 +40,54 @@ sys.modules["codex_lb_plugin_lbcore"] = lbcore
 router = APIRouter()
 
 
-def _fail(exc: Exception) -> HTTPException:
-    status = getattr(exc, "status", 0)
-    return HTTPException(status_code=status if status in (400, 403, 404, 409) else 502, detail=str(exc))
+def _fail(exc: lbcore.CodexLbError) -> HTTPException:
+    status = 502
+    if isinstance(exc, lbcore.CodexLbTimeout):
+        status = 504
+    elif exc.source == "local" and exc.status in (400, 403, 404, 409, 503):
+        status = exc.status
+    return HTTPException(status_code=status, detail=str(exc))
+
+
+@contextmanager
+def _dashboard_errors():
+    try:
+        yield
+    except lbcore.CodexLbError as exc:
+        raise _fail(exc) from None
+    except (sqlite3.Error, OSError):
+        raise HTTPException(status_code=503, detail="Local plugin state is unavailable") from None
 
 
 @router.get("/status")
 def status() -> dict:
-    cfg = lbcore.settings()
-    return {
-        "configured": bool(lbcore.base_urls(cfg)) and bool(lbcore.api_key()),
-        "mode": lbcore.mode(cfg),
-        "default_fast": lbcore.default_fast(cfg),
-        "tiers": lbcore.tier_summary(),
-    }
+    with _dashboard_errors():
+        cfg = lbcore.settings()
+        return {
+            "configured": bool(lbcore.base_urls(cfg)) and bool(lbcore.api_key()),
+            "mode": lbcore.mode(cfg),
+            "default_fast": lbcore.default_fast(cfg),
+            "tiers": lbcore.tier_summary(),
+        }
 
 
 @router.get("/usage")
 def usage() -> dict:
-    try:
+    with _dashboard_errors():
         return lbcore.usage()
-    except lbcore.CodexLbError as exc:
-        raise _fail(exc) from None
 
 
 @router.get("/reset-credits")
 def reset_credits() -> dict:
-    try:
+    with _dashboard_errors():
         credits = lbcore.reset_credits()
-    except lbcore.CodexLbError as exc:
-        raise _fail(exc) from None
-    return {"credits": credits, "can_redeem": lbcore.mode() == "read_write", "history": lbcore.redeem_history()}
+        can_redeem = lbcore.mode() == "read_write"
+        response = {"credits": credits, "can_redeem": can_redeem}
+        try:
+            response["history"] = lbcore.redeem_history()
+        except (sqlite3.Error, OSError):
+            response.update(history=[], history_warning="History unavailable")
+        return response
 
 
 class RedeemBody(BaseModel):
@@ -88,7 +107,5 @@ class RedeemBody(BaseModel):
 
 @router.post("/reset-credits/redeem")
 def redeem(body: RedeemBody) -> dict:
-    try:
+    with _dashboard_errors():
         return lbcore.redeem(body.account_id, body.redeem_id)
-    except lbcore.CodexLbError as exc:
-        raise _fail(exc) from None

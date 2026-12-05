@@ -306,7 +306,7 @@ class _Fake:
         self.credits = [
             {
                 "account_id": "acc1",
-                "email": "someone@example.com",
+                "email": "someone@example.test",
                 "redeem_id": "r1",
                 "expiredAt": "2026-10-20T00:00:00Z",
             }
@@ -373,7 +373,7 @@ def test_usage_maps_pool_and_sends_key(lb):
 
 def test_reset_credits_mask_email(lb):
     credits = lb.core.reset_credits()
-    assert credits[0]["account"] == "so…@example.com"
+    assert credits[0]["account"] == "so…@example.test"
     assert "someone" not in json.dumps(credits)
 
 
@@ -387,7 +387,8 @@ def test_redeem_refused_in_read_only(lb):
 def test_redeem_in_read_write_posts_and_logs(lb):
     lb.cfg["mode"] = "read_write"
     out = lb.core.redeem("acc1", "r1")
-    assert out["account"] == "so…@example.com"
+    assert out["audit_logged"] is True
+    assert out["account"] == "so…@example.test"
     assert ("POST", "/v1/reset-credit", {"account_id": "acc1", "redeem_id": "r1"}) in lb.fake.calls
     assert lb.core.redeem_history()[0]["ok"] is True
 
@@ -636,3 +637,18 @@ def test_usage_returns_public_limit_fields(plugin, monkeypatch, field):
     ]
     monkeypatch.setattr(plugin.core, "_request", lambda *args: {field: entries})
     assert plugin.core.usage()["limits"] == [public]
+
+
+@pytest.mark.parametrize("error", [OSError(), sqlite3.OperationalError()])
+def test_redeem_preserves_success_when_audit_is_unavailable(lb, monkeypatch, error, caplog):
+    lb.cfg["mode"] = "read_write"
+    monkeypatch.setattr(lb.core, "log_redeem", Mock(side_effect=error))
+    out = lb.core.redeem("acc1", "r1")
+    assert out == {
+        "account": "so…@example.test",
+        "result": {"code": "ok", "windows_reset": 1, "redeemed_at": None},
+        "audit_logged": False,
+        "audit_warning": "Reset credit redeemed upstream, but local audit logging failed",
+    }
+    assert out["audit_warning"] in caplog.text
+    assert [method for method, *_ in lb.fake.calls] == ["GET", "POST"]
