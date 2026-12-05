@@ -12,6 +12,7 @@ Verified on Hermes 0.22.0 in the CLI, tui_gateway, and the turn-isolation comput
 from __future__ import annotations
 
 import logging
+from collections.abc import Mapping
 from typing import Any
 
 from . import lbcore
@@ -22,13 +23,25 @@ _SOURCE = "codex-lb"
 
 
 def _on_llm_request(
-    request: Any = None, base_url: Any = None, session_id: Any = None, api_call_count: Any = None, **_: Any
+    request: Any = None,
+    base_url: Any = None,
+    session_id: Any = None,
+    api_call_count: Any = None,
+    turn_id: Any = None,
+    **_: Any,
 ) -> Any:
-    if not isinstance(request, dict) or not lbcore.is_codex_lb_url(base_url):
+    if not isinstance(request, dict):
         return None
-    if request.get("service_tier"):
-        return None  # something upstream already chose a tier; leave it alone
-    if not lbcore.wants_priority(str(session_id or ""), api_call_count):
+    try:
+        extra = request.get("extra_body")
+        if request.get("service_tier") or (isinstance(extra, Mapping) and extra.get("service_tier")):
+            return None
+        if not lbcore.is_codex_lb_url(base_url):
+            return None
+        if not lbcore.wants_priority(str(session_id or ""), api_call_count, turn_id=turn_id):
+            return None
+    except Exception:
+        log.debug("Could not determine the requested tier", exc_info=True)
         return None
     return {
         "request": {**request, "service_tier": lbcore.PRIORITY},
@@ -41,12 +54,17 @@ def _on_llm_execution(
     request: Any = None, next_call: Any = None, base_url: Any = None, session_id: Any = None, **_: Any
 ) -> Any:
     result = next_call(request)
-    if lbcore.is_codex_lb_url(base_url):
-        try:
-            requested = (request or {}).get("service_tier") if isinstance(request, dict) else None
+    try:
+        if lbcore.is_codex_lb_url(base_url):
+            requested = None
+            if isinstance(request, Mapping):
+                requested = request.get("service_tier")
+                extra = request.get("extra_body")
+                if isinstance(extra, Mapping):
+                    requested = extra.get("service_tier", requested)
             lbcore.record_tier(str(session_id or ""), requested, getattr(result, "service_tier", None))
-        except Exception:  # counters must never fail a model call
-            log.debug("codex-lb: could not record served tier", exc_info=True)
+    except Exception:  # counters must never fail a model call
+        log.debug("Could not record served tier", exc_info=True)
     return result
 
 
@@ -82,16 +100,20 @@ def _status_text(session_id: str) -> str:
     return "\n".join(lines)
 
 
-def _lbfast(raw_args: str, session_id: str | None = None) -> str:
-    arg = (raw_args or "").strip().lower() or "status"
-    if arg != "status" and arg not in lbcore.FAST_MODES:
+def _lbfast(raw_args: str = "", session_id: str | None = None) -> str:
+    arg = raw_args.strip().lower() if isinstance(raw_args, str) else None
+    if arg not in ("", "status", *lbcore.FAST_MODES):
         return "Usage: /lbfast on|off|auto|status"
-    session_id = _session_id() if session_id is None else session_id.strip()
-    if not session_id:
-        return "No active session."
-    if arg == "status":
-        return _status_text(session_id)
-    lbcore.set_fast(session_id, arg)
+    try:
+        session_id = _session_id() if session_id is None else session_id.strip()
+        if not session_id:
+            return "No active session."
+        if arg in ("", "status"):
+            return _status_text(session_id)
+        lbcore.set_fast(session_id, arg)
+    except Exception:
+        log.debug("Could not access fast mode settings", exc_info=True)
+        return "Fast mode settings are unavailable. Try /lbfast again."
     note = " The priority tier uses more of your subscription quota." if arg != "off" else ""
     return f"codex-lb fast mode {arg} for this session.{note}"
 
