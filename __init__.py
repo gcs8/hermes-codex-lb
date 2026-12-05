@@ -60,9 +60,7 @@ def _session_id() -> str:
     try:
         from gateway.session_context import get_session_env
     except ImportError:
-        import os
-
-        return os.environ.get("HERMES_SESSION_ID", "")
+        return ""
     return get_session_env("HERMES_SESSION_ID") or ""
 
 
@@ -93,6 +91,8 @@ def _lbfast(raw_args: str) -> str:
     session_id = _session_id()
     arg = (raw_args or "").strip().lower()
     if arg in ("", "status"):
+        if not session_id:
+            return "No active session."
         return _status_text(session_id)
     if arg not in lbcore.FAST_MODES:
         return "Usage: /lbfast on|off|auto|status"

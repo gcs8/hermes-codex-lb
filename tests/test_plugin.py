@@ -356,7 +356,7 @@ def test_redirect_response_closes_at_headers(plugin, status):
     response.info.return_value = {"Location": "/next"}
     handler = plugin.core._HTTP_OPENER.process_response["http"][0]
     with pytest.raises(plugin.core.CodexLbError) as err:
-        handler.http_response(urllib.request.Request(BASE), response)
+        handler.http_response(urllib.request.Request(BASE), response)  # noqa: S310 - fixed HTTP fixture
     assert err.value.status == status
     response.close.assert_called_once_with()
     response.read.assert_not_called()
@@ -383,3 +383,89 @@ def test_http_error_closes_response(plugin, monkeypatch):
         plugin.core.usage()
     assert err.value.status == 403
     assert stream.closed
+
+
+def test_empty_session_has_its_own_summary(plugin, monkeypatch):
+    core = plugin.core
+    core.record_tier("s1", "priority", "priority")
+    assert core.tier_summary("")["counts"] == []
+    assert core.tier_summary("")["last"] is None
+    assert core.tier_summary()["priority_requested"] == 1
+    monkeypatch.setattr(plugin.mod, "_session_id", lambda: "")
+    monkeypatch.setattr(plugin.mod, "_status_text", lambda *_: pytest.fail("status needs an active session"))
+    for command in ("", "status"):
+        assert plugin.mod._lbfast(command) == "No active session."
+
+
+def test_session_id_uses_dispatcher_context(plugin, monkeypatch):
+    monkeypatch.setenv("HERMES_SESSION_ID", "process")
+    monkeypatch.setitem(sys.modules, "gateway.session_context", None)
+    assert plugin.mod._session_id() == ""
+    context = types.SimpleNamespace(get_session_env={"HERMES_SESSION_ID": "current"}.get)
+    monkeypatch.setitem(sys.modules, "gateway.session_context", context)
+    assert plugin.mod._session_id() == "current"
+
+
+def test_listed_credits_have_complete_identifiers(plugin, monkeypatch):
+    rows = [
+        {"account_id": 0, "redeem_id": " r "},
+        {"account_id": " a ", "redeem_id": 0},
+        {},
+        {"redeem_id": "r"},
+        {"account_id": "a"},
+        {"account_id": None, "redeem_id": "r"},
+        {"account_id": "a", "redeem_id": "  "},
+    ]
+    monkeypatch.setattr(plugin.core, "_request", lambda *args: rows)
+    assert [(c["account_id"], c["redeem_id"]) for c in plugin.core.reset_credits()] == [("0", "r"), ("a", "0")]
+
+
+@pytest.mark.parametrize(("account", "credit"), [(" ", "r"), ("a", ""), ("a" * 257, "r"), ("a", "r" * 257)])
+def test_core_redeem_requires_valid_identifiers(plugin, monkeypatch, account, credit):
+    plugin.cfg["mode"] = "read_write"
+    monkeypatch.setattr(plugin.core, "_request", lambda *args: pytest.fail("validation must precede lookup"))
+    with pytest.raises(plugin.core.CodexLbError) as err:
+        plugin.core.redeem(account, credit)
+    assert err.value.status == 400
+
+
+def test_redeem_checks_current_mode_and_releases_credit(plugin, monkeypatch):
+    core = plugin.core
+    plugin.cfg["mode"] = "read_write"
+    rows = [{"account_id": "a", "redeem_id": "r"}]
+
+    def lookup(*args):
+        assert args == ("GET", "/reset-credit")
+        plugin.cfg["mode"] = "read_only"
+        return rows
+
+    monkeypatch.setattr(core, "_request", lookup)
+    with pytest.raises(core.CodexLbError) as err:
+        core.redeem("a", "r")
+    assert err.value.status == 403
+
+    plugin.cfg["mode"] = "read_write"
+    monkeypatch.setattr(core, "_request", lambda method, *args: rows if method == "GET" else {"redeemed": True})
+    assert core.redeem("a", "r")["result"] == {"redeemed": True}
+
+
+@pytest.mark.parametrize("field", ["upstream_limits", "limits"])
+def test_usage_returns_public_limit_fields(plugin, monkeypatch, field):
+    public = {
+        "limit_type": "credits",
+        "limit_window": "5h",
+        "max_value": 10,
+        "current_value": 4,
+        "remaining_value": 6,
+        "source": "aggregate",
+        "reset_at": "2026-01-01T00:00:00Z",
+    }
+    private = "alice@sample.test"
+    entries = [
+        {**public, "email": private, "model_filter": private},
+        private,
+        {},
+        {"source": private, "limit_window": [private], "max_value": private},
+    ]
+    monkeypatch.setattr(plugin.core, "_request", lambda *args: {field: entries})
+    assert plugin.core.usage()["limits"] == [public]

@@ -13,24 +13,30 @@ import http.client
 import ipaddress
 import json
 import logging
+import math
 import re
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Mapping
+from contextlib import contextmanager
 from typing import Any
 
 log = logging.getLogger(__name__)
 
 PLUGIN_ID = "codex-lb"
-SECRET_NAME = "CODEX_LB_PLUGIN_API_KEY"
+SECRET_NAME = "CODEX_LB_PLUGIN_API_KEY"  # noqa: S105 - setting name
 FAST_MODES = ("off", "on", "auto")
 AUTO_WINDOW_SECONDS = 60
 PRIORITY = "priority"
 UNKNOWN_TIER = "unknown"  # what record_tier stores when the response carried no service_tier
 _HTTP_TIMEOUT = 10.0
 _MAX_BODY = 1 << 20
+MAX_CREDIT_ID_LENGTH = 256
+_redeem_lock = threading.Lock()
+_in_flight = set()
 
 
 # ── config ──────────────────────────────────────────────────────────────────────
@@ -204,20 +210,21 @@ def tier_summary(session_id: str | None = None) -> dict[str, Any]:
     Priority requests are split by what was reported: ``priority``, another tier, or no tier (#12)."""
     conn = _db()
     try:
-        if session_id:
+        if session_id is not None:
             rows = conn.execute(
                 "SELECT requested, served, n, last_at FROM tier_counts WHERE session_id = ?", (session_id,)
             ).fetchall()
+            last = conn.execute(
+                "SELECT requested, served, last_at FROM tier_counts WHERE session_id = ? ORDER BY last_at DESC LIMIT 1",
+                (session_id,),
+            ).fetchone()
         else:
             rows = conn.execute(
                 "SELECT requested, served, SUM(n), MAX(last_at) FROM tier_counts GROUP BY requested, served"
             ).fetchall()
-        last = conn.execute(
-            "SELECT requested, served, last_at FROM tier_counts "
-            + ("WHERE session_id = ? " if session_id else "")
-            + "ORDER BY last_at DESC LIMIT 1",
-            ((session_id,) if session_id else ()),
-        ).fetchone()
+            last = conn.execute(
+                "SELECT requested, served, last_at FROM tier_counts ORDER BY last_at DESC LIMIT 1"
+            ).fetchone()
     finally:
         conn.close()
     counts = [{"requested": r, "served": s, "n": int(n)} for r, s, n, _ in rows]
@@ -257,7 +264,16 @@ def redeem_history(limit: int = 20) -> list[dict[str, Any]]:
         ).fetchall()
     finally:
         conn.close()
-    return [{"at": a, "account": acc, "ok": bool(ok), "detail": d} for a, acc, ok, d in rows]
+    history = []
+    for at, account, ok, detail in rows:
+        if ok:
+            try:
+                result = json.loads(detail)
+            except ValueError:
+                result = {}
+            detail = json.dumps(_redeem_result(result))
+        history.append({"at": at, "account": account, "ok": bool(ok), "detail": detail})
+    return history
 
 
 # ── codex-lb client ─────────────────────────────────────────────────────────────
@@ -298,7 +314,7 @@ def _request(method: str, path: str, body: dict | None = None) -> Any:
         raise CodexLbError(f"No API key: set {SECRET_NAME} in the plugin's settings")
     data = json.dumps(body).encode() if body is not None else None
     try:
-        req = urllib.request.Request(
+        req = urllib.request.Request(  # noqa: S310 - base_urls selects HTTP(S) and the opener handles only HTTP(S)
             urls[0] + path,
             data=data,
             method=method,
@@ -326,18 +342,52 @@ def _request(method: str, path: str, body: dict | None = None) -> Any:
 # endpoint Hermes already uses), so ``/usage`` is codex-lb's ``GET /v1/usage``.
 
 
+def _number(value: Any) -> int | float | None:
+    if type(value) is int or (type(value) is float and math.isfinite(value)):
+        return value
+    return None
+
+
+def _timestamp(value: Any) -> bool:
+    pattern = r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?(?:Z|[+-][0-9]{2}:[0-9]{2})?"
+    return isinstance(value, str) and re.fullmatch(pattern, value) is not None
+
+
+def _usage_limit(entry: Mapping) -> dict:
+    limit = {
+        key: n
+        for key in ("max_value", "current_value", "remaining_value")
+        if (n := _number(entry.get(key))) is not None
+    }
+    for key, choices in (
+        ("limit_type", ("credits", "total_tokens", "input_tokens", "output_tokens", "cost_usd")),
+        ("limit_window", ("5h", "7d", "daily", "weekly", "monthly")),
+        ("source", ("api_key_limit", "aggregate")),
+    ):
+        if entry.get(key) in choices:
+            limit[key] = entry[key]
+    if _timestamp(entry.get("reset_at")):
+        limit["reset_at"] = entry["reset_at"]
+    return limit
+
+
 def usage() -> dict[str, Any]:
     raw = _request("GET", "/usage")
     if not isinstance(raw, Mapping):
         raise CodexLbError("unexpected /v1/usage response")
-    pool = raw.get("account_pool_usage") or {}
+    pool = raw.get("account_pool_usage")
+    pool = pool if isinstance(pool, Mapping) else {}
+    entries = raw.get("upstream_limits") or raw.get("limits")
+    limits = []
+    if isinstance(entries, list):
+        limits = [limit for entry in entries if isinstance(entry, Mapping) and (limit := _usage_limit(entry))]
     return {
-        "requests": raw.get("request_count"),
-        "total_tokens": raw.get("total_tokens"),
-        "cached_input_tokens": raw.get("cached_input_tokens"),
-        "cost_usd": raw.get("total_cost_usd"),
-        "pool_remaining_percent": {"primary": pool.get("primary"), "secondary": pool.get("secondary")},
-        "limits": list(raw.get("upstream_limits") or raw.get("limits") or []),
+        "requests": _number(raw.get("request_count")),
+        "total_tokens": _number(raw.get("total_tokens")),
+        "cached_input_tokens": _number(raw.get("cached_input_tokens")),
+        "cost_usd": _number(raw.get("total_cost_usd")),
+        "pool_remaining_percent": {key: _number(pool.get(key)) for key in ("primary", "secondary")},
+        "limits": limits,
     }
 
 
@@ -353,29 +403,84 @@ def reset_credits() -> list[dict[str, Any]]:
     raw = _request("GET", "/reset-credit")
     if not isinstance(raw, list):
         raise CodexLbError("unexpected /v1/reset-credit response")
-    return [
-        {
-            "account_id": str(c.get("account_id") or ""),
-            "account": mask_email(c.get("email")),
-            "redeem_id": str(c.get("redeem_id") or ""),
-            "expires_at": c.get("expiredAt") or c.get("expired_at"),
-        }
-        for c in raw
-        if isinstance(c, Mapping)
-    ]
+    credits = []
+    for entry in raw:
+        if not isinstance(entry, Mapping):
+            continue
+        account_id = _credit_id(entry.get("account_id"))
+        redeem_id = _credit_id(entry.get("redeem_id"))
+        if account_id and redeem_id:
+            expiry = entry.get("expiredAt") or entry.get("expired_at")
+            credits.append(
+                {
+                    "account_id": account_id,
+                    "redeem_id": redeem_id,
+                    "account": mask_email(entry.get("email")),
+                    "expires_at": expiry if _timestamp(expiry) else None,
+                }
+            )
+    return credits
+
+
+def _credit_id(value: Any) -> str:
+    if type(value) is int:
+        value = str(value)
+    return value.strip() if isinstance(value, str) and len(value) <= MAX_CREDIT_ID_LENGTH else ""
+
+
+def _redeem_result(raw: Any) -> dict:
+    if not isinstance(raw, Mapping):
+        return {}
+    result = {key: raw[key] for key in ("ok", "redeemed") if isinstance(raw.get(key), bool)}
+    if type(raw.get("windows_reset")) is int:
+        result["windows_reset"] = raw["windows_reset"]
+    if "redeemed_at" in raw and (raw["redeemed_at"] is None or _timestamp(raw["redeemed_at"])):
+        result["redeemed_at"] = raw["redeemed_at"]
+    for key in ("status", "code"):
+        if raw.get(key) in ("ok", "success", "reset", "redeemed", "already_redeemed"):
+            result[key] = raw[key]
+    return result
+
+
+@contextmanager
+def _claim_credit(account_id: str, redeem_id: str):
+    from hermes_constants import get_hermes_home
+
+    key = (get_hermes_home().resolve(), account_id, redeem_id)
+    with _redeem_lock:
+        if key in _in_flight:
+            raise CodexLbError("That reset credit is already being redeemed", 409)
+        _in_flight.add(key)
+    try:
+        yield
+    finally:
+        with _redeem_lock:
+            _in_flight.remove(key)
+
+
+def _require_write_mode() -> None:
+    if mode() != "read_write":
+        raise CodexLbError("Redeeming reset credits needs mode: read_write", 403)
 
 
 def redeem(account_id: str, redeem_id: str) -> dict[str, Any]:
-    """Spend a banked reset credit. Only reachable in ``read_write`` mode, from a person."""
-    if mode() != "read_write":
-        raise CodexLbError("Redeeming reset credits needs mode: read_write", 403)
-    match = next((c for c in reset_credits() if c["account_id"] == account_id and c["redeem_id"] == redeem_id), None)
-    if match is None:
-        raise CodexLbError("That reset credit is not available any more", 404)
-    try:
-        result = _request("POST", "/reset-credit", {"account_id": account_id, "redeem_id": redeem_id})
-    except CodexLbError as exc:
-        log_redeem(match["account"], False, str(exc))
-        raise
-    log_redeem(match["account"], True, json.dumps(result)[:500])
-    return {"account": match["account"], "result": result}
+    """Spend one available reset credit in the active profile."""
+    account_id, redeem_id = _credit_id(account_id), _credit_id(redeem_id)
+    if not account_id or not redeem_id:
+        raise CodexLbError("A bounded account ID and redeem ID are required", 400)
+    _require_write_mode()
+    with _claim_credit(account_id, redeem_id):
+        match = next(
+            (c for c in reset_credits() if c["account_id"] == account_id and c["redeem_id"] == redeem_id), None
+        )
+        if match is None:
+            raise CodexLbError("That reset credit is not available any more", 404)
+        _require_write_mode()
+        try:
+            raw = _request("POST", "/reset-credit", {"account_id": account_id, "redeem_id": redeem_id})
+        except CodexLbError as exc:
+            log_redeem(match["account"], False, str(exc))
+            raise
+        result = _redeem_result(raw)
+        log_redeem(match["account"], True, json.dumps(result))
+        return {"account": match["account"], "result": result}
