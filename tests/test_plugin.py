@@ -1314,3 +1314,1251 @@ def test_redeem_history_ordering_truncation_and_limit_guards(plugin, monkeypatch
     for bad_limit in (True, False, 1.5, "10", None):
         with pytest.raises(TypeError):
             core.redeem_history(bad_limit)
+
+
+# ── settings cache, SQLite schema memoization & bounded turn_window ──────────────
+
+
+def _unload_package() -> None:
+    for name in [k for k in sys.modules if k == "codexlb_under_test" or k.startswith("codexlb_under_test.")]:
+        sys.modules.pop(name, None)
+
+
+def _install_file_config_loader(hcfg, monkeypatch):
+    """Return a file-backed config loader for settings-cache tests.
+
+    Uses Hermes's real ``load_config_readonly`` under ``HERMES_SRC``; in standalone
+    ``tests/run.sh`` (whose shim always returns ``{}``), installs a PyYAML-backed
+    loader with managed overlay, env expansion, and ``FailedConfigRead`` fallback.
+    """
+    if hasattr(hcfg, "load_config"):
+        return hcfg.load_config_readonly
+
+    import re
+
+    import yaml
+
+    env_re = re.compile(r"\$\{([^}]+)\}")
+    last_good: dict[str, dict] = {}
+
+    class FailedConfigRead(dict):
+        pass
+
+    def _deep_merge(base: dict, overlay: dict) -> dict:
+        out = dict(base)
+        for k, v in overlay.items():
+            if isinstance(out.get(k), dict) and isinstance(v, dict):
+                out[k] = _deep_merge(out[k], v)
+            else:
+                out[k] = v
+        return out
+
+    def _expand(obj):
+        if isinstance(obj, str):
+
+            def _sub(match):
+                ref = match.group(1).strip()
+                name = ref[4:].strip() if ref.startswith("env:") else ref
+                return os.environ.get(name, match.group(0))
+
+            return env_re.sub(_sub, obj)
+        if isinstance(obj, list):
+            return [_expand(v) for v in obj]
+        if isinstance(obj, dict):
+            return {k: _expand(v) for k, v in obj.items()}
+        return obj
+
+    def _loader():
+        home = os.environ.get("HERMES_HOME", "")
+        cfg_path = os.path.abspath(os.path.join(home, "config.yaml"))
+        try:
+            with open(cfg_path, encoding="utf-8-sig") as f:
+                data = yaml.safe_load(f.read()) or {}
+            if not isinstance(data, dict):
+                data = {}
+        except FileNotFoundError:
+            return {}
+        except (OSError, UnicodeDecodeError, yaml.YAMLError):
+            return FailedConfigRead(last_good.get(cfg_path, {}))
+        managed_dir = os.environ.get("HERMES_MANAGED_DIR", "").strip()
+        if managed_dir:
+            managed_path = os.path.join(managed_dir, "config.yaml")
+            if os.path.isfile(managed_path):
+                with open(managed_path, encoding="utf-8-sig") as f:
+                    overlay = yaml.safe_load(f.read()) or {}
+                if isinstance(overlay, dict):
+                    data = _deep_merge(data, overlay)
+        expanded = _expand(data)
+        last_good[cfg_path] = expanded
+        return expanded
+
+    monkeypatch.setattr(hcfg, "load_config_readonly", _loader)
+    return _loader
+
+
+class _CountingConn:
+    def __init__(self, conn, on_executescript):
+        self._conn = conn
+        self._on_executescript = on_executescript
+
+    def executescript(self, sql):
+        self._on_executescript()
+        return self._conn.executescript(sql)
+
+    def execute(self, *a, **kw):
+        return self._conn.execute(*a, **kw)
+
+    def close(self):
+        return self._conn.close()
+
+    def __enter__(self):
+        self._conn.__enter__()
+        return self
+
+    def __exit__(self, *exc):
+        return self._conn.__exit__(*exc)
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+
+def _write_config(hermes_home: Path, *, base_url: str = BASE, default_fast: str = "off", mode: str = "read_only"):
+    hermes_home.mkdir(parents=True, exist_ok=True)
+    cfg_path = hermes_home / "config.yaml"
+    cfg_path.write_text(
+        "plugins:\n"
+        "  entries:\n"
+        "    codex-lb:\n"
+        "      settings:\n"
+        "        base_urls:\n"
+        f"          - {base_url}\n"
+        f'        default_fast: "{default_fast}"\n'
+        f'        mode: "{mode}"\n',
+        encoding="utf-8",
+    )
+    return cfg_path
+
+
+def test_settings_cache_hits_and_returns_defensive_copy(tmp_path, monkeypatch):
+    import hermes_cli.config as hcfg
+
+    home = tmp_path / "profile-a"
+    _write_config(home, default_fast="off")
+    monkeypatch.setenv("HERMES_HOME", str(home))
+
+    calls = 0
+    orig_loader = _install_file_config_loader(hcfg, monkeypatch)
+
+    def counting_loader():
+        nonlocal calls
+        calls += 1
+        return orig_loader()
+
+    monkeypatch.setattr(hcfg, "load_config_readonly", counting_loader)
+    mod = _load_package()
+    try:
+        first = mod.lbcore.settings()
+        first["default_fast"] = "mutated"
+        second = mod.lbcore.settings()
+        assert calls == 1
+        assert second["default_fast"] == "off"
+    finally:
+        _unload_package()
+
+
+def test_settings_cache_invalidates_on_mtime_size_profile_and_monkeypatch(tmp_path, monkeypatch):
+    import hermes_cli.config as hcfg
+
+    _install_file_config_loader(hcfg, monkeypatch)
+    profile_a = tmp_path / "profile-a"
+    profile_b = tmp_path / "profile-b"
+    cfg_a = _write_config(profile_a, default_fast="off", mode="read_only")
+    _write_config(profile_b, base_url="http://lb-b.test:2455/v1", default_fast="on", mode="read_write")
+    monkeypatch.setenv("HERMES_HOME", str(profile_a))
+
+    mod = _load_package()
+    try:
+        core = mod.lbcore
+        assert core.settings()["default_fast"] == "off"
+
+        # 1) Size change invalidates immediately
+        _write_config(profile_a, default_fast="auto", mode="read_write")
+        assert core.settings()["default_fast"] == "auto"
+        assert core.settings()["mode"] == "read_write"
+
+        # 2) Same-size edit with bumped mtime_ns invalidates immediately
+        before_stat = cfg_a.stat()
+        new_text = cfg_a.read_text(encoding="utf-8").replace('default_fast: "auto"', 'default_fast: "on"  ')
+        assert len(new_text.encode("utf-8")) == before_stat.st_size
+        cfg_a.write_text(new_text, encoding="utf-8")
+        os.utime(cfg_a, ns=(before_stat.st_atime_ns, before_stat.st_mtime_ns + 5_000_000_000))
+        assert core.settings()["default_fast"] == "on"
+
+        # 3) Switching HERMES_HOME immediately serves the other profile
+        monkeypatch.setenv("HERMES_HOME", str(profile_b))
+        b_settings = core.settings()
+        assert b_settings["base_urls"] == ["http://lb-b.test:2455/v1"]
+        assert b_settings["default_fast"] == "on"
+
+        # 4) Monkeypatching load_config_readonly invalidates immediately
+        monkeypatch.setattr(
+            hcfg,
+            "load_config_readonly",
+            lambda: {"plugins": {"entries": {"codex-lb": {"settings": {"default_fast": "off"}}}}},
+        )
+        assert core.settings() == {"default_fast": "off"}
+
+        monkeypatch.setattr(
+            hcfg,
+            "load_config_readonly",
+            lambda: {"plugins": {"entries": {"codex-lb": {"settings": {"default_fast": "auto"}}}}},
+        )
+        assert core.settings() == {"default_fast": "auto"}
+    finally:
+        _unload_package()
+
+
+def test_settings_cache_bypasses_when_config_missing(tmp_path, monkeypatch):
+    import hermes_cli.config as hcfg
+
+    home = tmp_path / "empty-profile"
+    home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+
+    calls = 0
+
+    def dynamic_loader():
+        nonlocal calls
+        calls += 1
+        return {"plugins": {"entries": {"codex-lb": {"settings": {"default_fast": "on" if calls > 1 else "off"}}}}}
+
+    monkeypatch.setattr(hcfg, "load_config_readonly", dynamic_loader)
+    mod = _load_package()
+    try:
+        assert mod.lbcore.settings()["default_fast"] == "off"
+        assert mod.lbcore.settings()["default_fast"] == "on"
+        assert calls == 2
+    finally:
+        _unload_package()
+
+
+def test_internal_operations_thread_cfg_once(lb, monkeypatch):
+    calls = 0
+    orig_settings = lb.core.settings
+
+    def counting_settings():
+        nonlocal calls
+        calls += 1
+        return orig_settings()
+
+    monkeypatch.setattr(lb.core, "settings", counting_settings)
+    lb.cfg["mode"] = "read_write"
+
+    # redeem() reads fresh settings twice (pre-claim check + GET, then pre-POST recheck + POST)
+    # rather than four redundant reads without cfg threading.
+    calls = 0
+    lb.core.redeem("acc1", "r1")
+    assert calls == 2
+
+
+def test_agent_hooks_thread_cfg_once(plugin, monkeypatch):
+    calls = 0
+    orig_settings = plugin.core.settings
+
+    def counting_settings():
+        nonlocal calls
+        calls += 1
+        return orig_settings()
+
+    monkeypatch.setattr(plugin.core, "settings", counting_settings)
+    plugin.cfg["default_fast"] = "on"
+
+    calls = 0
+    out = plugin.mod._on_llm_request(request=_request(), base_url=BASE, session_id="s1", api_call_count=1)
+    assert out is not None and out["request"]["service_tier"] == "priority"
+    assert calls == 1
+
+    calls = 0
+    served = types.SimpleNamespace(service_tier="priority")
+    res = plugin.mod._on_llm_execution(
+        request={**_request(), "service_tier": "priority"},
+        next_call=lambda _r: served,
+        base_url=BASE,
+        session_id="s1",
+    )
+    assert res is served
+    assert calls == 1
+
+    calls = 0
+    text = plugin.mod._status_text("s1")
+    assert "codex-lb fast mode: on" in text
+    assert calls == 1
+
+
+def test_db_schema_memoizes_and_reinitializes_on_recreate_profile_and_memory(tmp_path, monkeypatch):
+    import plugins.plugin_storage as pstorage
+
+    profile_a = tmp_path / "home-a"
+    profile_b = tmp_path / "home-b"
+    profile_a.mkdir()
+    profile_b.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(profile_a))
+
+    ddl_runs = 0
+    orig_plugin_db = pstorage.plugin_db
+
+    def _bump():
+        nonlocal ddl_runs
+        ddl_runs += 1
+
+    monkeypatch.setattr(
+        pstorage, "plugin_db", lambda name, fn="data.db": _CountingConn(orig_plugin_db(name, fn), _bump)
+    )
+
+    mod = _load_package()
+    try:
+        core = mod.lbcore
+        core.set_fast("s1", "on")
+        assert ddl_runs == 1
+
+        # Subsequent open on same DB inode skips schema init
+        assert core.get_fast("s1") == "on"
+        assert ddl_runs == 1
+
+        # Verify expected indexes exist
+        conn = core._db()
+        try:
+            indexes = {
+                row[0]
+                for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'index'").fetchall()
+            }
+            assert "idx_tier_counts_last_at" in indexes
+            assert "idx_turn_window_opened_at" in indexes
+        finally:
+            conn.close()
+        assert ddl_runs == 1
+
+        # Delete state.db (and sidecars) -> recreate gets new inode and re-initializes schema
+        db_dir = profile_a / "plugin-data" / core.PLUGIN_ID
+        for p in db_dir.glob("state.db*"):
+            p.unlink()
+        core.set_fast("s2", "auto")
+        assert ddl_runs == 2
+        assert core.get_fast("s2") == "auto"
+        assert ddl_runs == 2
+
+        # Switch HERMES_HOME to profile B -> initializes new profile DB cleanly
+        monkeypatch.setenv("HERMES_HOME", str(profile_b))
+        core.set_fast("s3", "on")
+        assert ddl_runs == 3
+        assert core.get_fast("s2") == "off"
+        assert core.get_fast("s3") == "on"
+        assert ddl_runs == 3
+
+        # In-memory DB always runs schema init cleanly
+        monkeypatch.setattr(
+            pstorage,
+            "plugin_db",
+            lambda name, fn="data.db": _CountingConn(sqlite3.connect(":memory:"), _bump),
+        )
+        c1 = core._db()
+        c2 = core._db()
+        try:
+            assert ddl_runs == 5
+            assert c1.execute("SELECT COUNT(*) FROM fast_mode").fetchone()[0] == 0
+            assert c2.execute("SELECT COUNT(*) FROM tier_counts").fetchone()[0] == 0
+        finally:
+            c1.close()
+            c2.close()
+    finally:
+        _unload_package()
+
+
+def test_wants_priority_auto_opens_sqlite_once_and_prunes_expired_windows(plugin, monkeypatch):
+    import plugins.plugin_storage as pstorage
+
+    core = plugin.core
+    core.set_fast("s-expired", "auto")
+    core.set_fast("s-active", "auto")
+    core.set_fast("s-new", "auto")
+
+    opens = 0
+    orig_plugin_db = pstorage.plugin_db
+
+    def counting_plugin_db(name, fn="data.db"):
+        nonlocal opens
+        opens += 1
+        return orig_plugin_db(name, fn)
+
+    monkeypatch.setattr(pstorage, "plugin_db", counting_plugin_db)
+
+    # Open expired window at t=100, active window at t=1000
+    opens = 0
+    assert core.wants_priority("s-expired", api_call_count=1, now=100.0) is True
+    assert opens == 1
+
+    opens = 0
+    assert core.wants_priority("s-active", api_call_count=1, now=1000.0) is True
+    assert opens == 1
+
+    # Read path in auto mode also opens SQLite exactly once
+    opens = 0
+    assert core.wants_priority("s-active", api_call_count=2, now=1010.0) is True
+    assert opens == 1
+
+    # New turn at t=1020 prunes s-expired (100 < 1020 - 600) while preserving s-active (1000)
+    opens = 0
+    assert core.wants_priority("s-new", api_call_count=1, now=1020.0) is True
+    assert opens == 1
+
+    conn = core._db()
+    try:
+        remaining = {row[0] for row in conn.execute("SELECT session_id FROM turn_window").fetchall()}
+    finally:
+        conn.close()
+    assert remaining == {"s-active", "s-new"}
+    assert core.wants_priority("s-active", api_call_count=3, now=1025.0) is True
+
+
+def test_tier_summary_single_session_and_global_parity(plugin, monkeypatch):
+    core = plugin.core
+    assert core.tier_summary() == {
+        "counts": [],
+        "priority_requested": 0,
+        "priority_reported": 0,
+        "priority_reported_other": 0,
+        "priority_unreported": 0,
+        "priority_reported_by_tier": {},
+        "last": None,
+    }
+
+    conn = core._db()
+    try:
+        with conn:
+            conn.executemany(
+                "INSERT INTO tier_counts(session_id, requested, served, n, last_at) VALUES (?, ?, ?, ?, ?)",
+                [
+                    ("s1", "priority", "priority", 2, 100.0),
+                    ("s1", "priority", "default", 3, 250.0),
+                    ("s1", "none", "default", 1, 150.0),
+                    ("s2", "priority", "default", 4, 200.0),
+                    ("s2", "priority", "unknown", 5, 300.0),
+                    ("s2", "priority", "flex", 1, 175.0),
+                ],
+            )
+    finally:
+        conn.close()
+
+    select_count = 0
+    orig_db = core._db
+
+    class _SelectCounter:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def execute(self, sql, *a, **kw):
+            nonlocal select_count
+            if sql.lstrip().upper().startswith("SELECT"):
+                select_count += 1
+            return self._inner.execute(sql, *a, **kw)
+
+        def close(self):
+            return self._inner.close()
+
+    monkeypatch.setattr(core, "_db", lambda: _SelectCounter(orig_db()))
+
+    s1 = core.tier_summary("s1")
+    assert select_count == 1
+    assert s1["priority_requested"] == 5
+    assert s1["priority_reported"] == 2
+    assert s1["priority_reported_other"] == 3
+    assert s1["priority_unreported"] == 0
+    assert s1["priority_reported_by_tier"] == {"default": 3, "priority": 2}
+    assert s1["last"] == {"requested": "priority", "served": "default", "at": 250.0}
+    assert sorted(s1["counts"], key=lambda c: (c["requested"], c["served"])) == [
+        {"requested": "none", "served": "default", "n": 1},
+        {"requested": "priority", "served": "default", "n": 3},
+        {"requested": "priority", "served": "priority", "n": 2},
+    ]
+
+    select_count = 0
+    glob = core.tier_summary()
+    assert select_count == 1
+    assert glob["priority_requested"] == 15
+    assert glob["priority_reported"] == 2
+    assert glob["priority_reported_other"] == 8
+    assert glob["priority_unreported"] == 5
+    assert glob["priority_reported_by_tier"] == {"default": 7, "flex": 1, "priority": 2, "unknown": 5}
+    assert glob["last"] == {"requested": "priority", "served": "unknown", "at": 300.0}
+    assert sorted(glob["counts"], key=lambda c: (c["requested"], c["served"])) == [
+        {"requested": "none", "served": "default", "n": 1},
+        {"requested": "priority", "served": "default", "n": 7},
+        {"requested": "priority", "served": "flex", "n": 1},
+        {"requested": "priority", "served": "priority", "n": 2},
+        {"requested": "priority", "served": "unknown", "n": 5},
+    ]
+
+
+def test_settings_cache_honors_managed_overlay_env_expansion_deepcopy_and_redeem_bypass(tmp_path, monkeypatch):
+    import hermes_cli.config as hcfg
+
+    home = tmp_path / "profile-policy"
+    managed_dir = tmp_path / "managed"
+    managed_dir.mkdir()
+    _write_config(home, base_url=BASE, default_fast="off", mode="read_only")
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setenv("HERMES_MANAGED_DIR", str(managed_dir))
+
+    calls = 0
+    orig_loader = _install_file_config_loader(hcfg, monkeypatch)
+
+    def counting_loader():
+        nonlocal calls
+        calls += 1
+        return orig_loader()
+
+    monkeypatch.setattr(hcfg, "load_config_readonly", counting_loader)
+    mod = _load_package()
+    try:
+        core = mod.lbcore
+
+        # 1) Deep-copy isolation: mutating nested base_urls list must not poison cached settings
+        first = core.settings()
+        first["base_urls"].append("http://mutated.test:9999/v1")
+        first["default_fast"] = "mutated"
+        second = core.settings()
+        assert calls == 1
+        assert second["base_urls"] == [BASE]
+        assert second["default_fast"] == "off"
+
+        # 2) Managed policy overlay creation, edit, and deletion invalidate immediately
+        managed_cfg = managed_dir / "config.yaml"
+        managed_cfg.write_text(
+            "plugins:\n"
+            "  entries:\n"
+            "    codex-lb:\n"
+            "      settings:\n"
+            '        default_fast: "on"\n'
+            '        mode: "read_write"\n',
+            encoding="utf-8",
+        )
+        overlaid = core.settings()
+        assert calls == 2
+        assert overlaid["default_fast"] == "on"
+        assert overlaid["mode"] == "read_write"
+
+        managed_cfg.write_text(
+            "plugins:\n"
+            "  entries:\n"
+            "    codex-lb:\n"
+            "      settings:\n"
+            '        default_fast: "auto"\n'
+            '        mode: "read_only"\n',
+            encoding="utf-8",
+        )
+        updated_overlay = core.settings()
+        assert calls == 3
+        assert updated_overlay["default_fast"] == "auto"
+        assert updated_overlay["mode"] == "read_only"
+
+        managed_cfg.unlink()
+        after_unlink = core.settings()
+        assert calls == 4
+        assert after_unlink["default_fast"] == "off"
+        assert after_unlink["mode"] == "read_only"
+
+        # 3) Env-expanded settings (${VAR} and ${env:VAR}) invalidate immediately on env changes
+        monkeypatch.setenv("TEST_CODEX_LB_URL", "http://lb1.test:2455/v1")
+        monkeypatch.setenv("TEST_CODEX_LB_FAST", "off")
+        (home / "config.yaml").write_text(
+            "plugins:\n"
+            "  entries:\n"
+            "    codex-lb:\n"
+            "      settings:\n"
+            "        base_urls:\n"
+            '          - "${TEST_CODEX_LB_URL}"\n'
+            '        default_fast: "${env:TEST_CODEX_LB_FAST}"\n'
+            '        mode: "read_only"\n',
+            encoding="utf-8",
+        )
+        calls = 0
+        env_first = core.settings()
+        env_hit = core.settings()
+        assert calls == 1
+        assert env_first == env_hit
+        assert env_first["base_urls"] == ["http://lb1.test:2455/v1"]
+        assert env_first["default_fast"] == "off"
+
+        monkeypatch.setenv("TEST_CODEX_LB_URL", "http://lb2.test:2455/v1")
+        monkeypatch.setenv("TEST_CODEX_LB_FAST", "on")
+        env_updated = core.settings()
+        assert calls == 2
+        assert env_updated["base_urls"] == ["http://lb2.test:2455/v1"]
+        assert env_updated["default_fast"] == "on"
+
+        # 4) redeem() always bypasses the settings cache for security-sensitive mode checks
+        calls = 0
+        assert core.settings()["mode"] == "read_only"
+        assert calls == 0  # warm cache hit
+        with pytest.raises(core.CodexLbError) as err:
+            core.redeem("acc1", "r1")
+        assert err.value.status == 403
+        assert calls == 1  # bypassed cache and called load_config_readonly fresh
+
+        # Even if a loader flips from read_write to read_only without touching file stat, redeem() sees it
+        dynamic_mode = {"value": "read_write"}
+
+        def flipping_loader():
+            return {
+                "plugins": {
+                    "entries": {
+                        "codex-lb": {
+                            "settings": {"base_urls": [BASE], "mode": dynamic_mode["value"]},
+                        }
+                    }
+                }
+            }
+
+        monkeypatch.setattr(hcfg, "load_config_readonly", flipping_loader)
+        assert core.settings()["mode"] == "read_write"  # primes cache with read_write
+        dynamic_mode["value"] = "read_only"
+        with pytest.raises(core.CodexLbError) as err2:
+            core.redeem("acc1", "r1")
+        assert err2.value.status == 403
+    finally:
+        _unload_package()
+
+
+def test_db_schema_heals_on_dropped_table_and_same_inode_wal_recreate(tmp_path, monkeypatch):
+    import plugins.plugin_storage as pstorage
+
+    home = tmp_path / "home-heal"
+    home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+
+    ddl_runs = 0
+    orig_plugin_db = pstorage.plugin_db
+
+    def _bump():
+        nonlocal ddl_runs
+        ddl_runs += 1
+
+    monkeypatch.setattr(
+        pstorage, "plugin_db", lambda name, fn="data.db": _CountingConn(orig_plugin_db(name, fn), _bump)
+    )
+
+    mod = _load_package()
+    try:
+        core = mod.lbcore
+        core.set_fast("s1", "on")
+        assert ddl_runs == 1
+        assert core.get_fast("s1") == "on"
+        assert ddl_runs == 1
+
+        db_path = home / "plugin-data" / core.PLUGIN_ID / "state.db"
+
+        # 1) Dropping fast_mode increments PRAGMA schema_version -> next get_fast() self-heals
+        raw = sqlite3.connect(db_path)
+        try:
+            raw.execute("DROP TABLE fast_mode")
+            raw.commit()
+        finally:
+            raw.close()
+
+        assert core.get_fast("s1") == "off"
+        assert ddl_runs == 2
+        assert core.get_fast("s1") == "off"
+        assert ddl_runs == 2
+
+        # 2) Truncating and recreating a non-empty WAL DB on the exact same inode self-heals
+        orig_ino = db_path.stat().st_ino
+        with open(db_path, "wb"):
+            pass
+        for suffix in ("-wal", "-shm"):
+            sidecar = Path(str(db_path) + suffix)
+            if sidecar.exists():
+                sidecar.unlink()
+        wal_init = sqlite3.connect(db_path)
+        try:
+            wal_init.execute("PRAGMA journal_mode=WAL")
+            assert wal_init.execute("PRAGMA schema_version").fetchone()[0] == 0
+        finally:
+            wal_init.close()
+
+        assert db_path.stat().st_ino == orig_ino
+        assert db_path.stat().st_size > 0
+
+        assert core.get_fast("s1") == "off"
+        assert ddl_runs == 3
+        core.set_fast("s2", "auto")
+        assert core.get_fast("s2") == "auto"
+        assert ddl_runs == 3
+    finally:
+        _unload_package()
+
+
+def test_tier_summary_global_last_tie_breaking_matches_origin_main(plugin):
+    core = plugin.core
+
+    def _expected_last(rows, session_filter=None):
+        buckets = {}
+        for sid, raw_req, raw_served, _n, last_at in rows:
+            if session_filter is not None and sid != session_filter:
+                continue
+            key = (core._norm_requested(raw_req), core._norm_stored_served(raw_served))
+            ts = float(last_at)
+            if key in buckets:
+                buckets[key] = max(buckets[key], ts)
+            else:
+                buckets[key] = ts
+        if not buckets:
+            return None
+        (req, srv), ts = max(buckets.items(), key=lambda item: (item[1], item[0][0], item[0][1]))
+        return {"requested": req, "served": srv, "at": ts}
+
+    cases = [
+        [("s1", "priority", "priority", 1, 10.0), ("s2", "none", "default", 1, 10.0)],
+        [("s2", "none", "default", 1, 10.0), ("s1", "priority", "priority", 1, 10.0)],
+        [
+            ("s0", "priority", "priority", 1, 5.0),
+            ("s3", "priority", "priority", 1, 10.0),
+            ("s2", "none", "default", 1, 10.0),
+        ],
+        [
+            ("s0", "priority", "priority", 1, 5.0),
+            ("s2", "none", "default", 1, 10.0),
+            ("s3", "priority", "priority", 1, 10.0),
+        ],
+        [("s1", "priority", "priority", 1, 10.0), ("s1", "none", "default", 1, 10.0)],
+        [("s1", "none", "default", 1, 10.0), ("s1", "priority", "priority", 1, 10.0)],
+        [("s1", "none", "default", 1, 10.0), ("s1", "PRIORITY", "PRIORITY", 1, 10.0)],
+    ]
+    for rows in cases:
+        conn = core._db()
+        try:
+            with conn:
+                conn.execute("DELETE FROM tier_counts")
+                conn.executemany(
+                    "INSERT INTO tier_counts(session_id, requested, served, n, last_at) VALUES (?, ?, ?, ?, ?)",
+                    rows,
+                )
+        finally:
+            conn.close()
+
+        assert core.tier_summary()["last"] == _expected_last(rows)
+        assert core.tier_summary("s1")["last"] == _expected_last(rows, session_filter="s1")
+
+
+def test_middleware_empty_base_url_short_circuits_before_settings(tmp_path, monkeypatch):
+    import hermes_cli.config as hcfg
+
+    home = tmp_path / "profile-empty-url"
+    home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+
+    calls = 0
+
+    def failing_loader():
+        nonlocal calls
+        calls += 1
+        raise OSError("config unavailable")
+
+    monkeypatch.setattr(hcfg, "load_config_readonly", failing_loader)
+    mod = _load_package()
+    try:
+        for empty_url in (None, "", "   ", "/"):
+            assert mod._on_llm_request(request={}, base_url=empty_url, session_id="s1", api_call_count=1) is None
+            sentinel = object()
+            assert (
+                mod._on_llm_execution(
+                    request={}, next_call=lambda r, s=sentinel: s, base_url=empty_url, session_id="s1"
+                )
+                is sentinel
+            )
+        assert calls == 0
+    finally:
+        _unload_package()
+
+
+def test_turn_window_prune_is_bounded_per_write_and_keeps_active_windows(plugin):
+    core = plugin.core
+    batch = core._TURN_WINDOW_PRUNE_BATCH
+    extra_expired = 100
+    total_expired = batch + extra_expired
+
+    conn = core._db()
+    try:
+        with conn:
+            conn.executemany(
+                "INSERT INTO turn_window(session_id, opened_at) VALUES (?, ?)",
+                [
+                    *[(f"exp-{i:04d}", 1.0 + i * 0.001) for i in range(total_expired)],
+                    ("active-1", 1000.0),
+                    ("active-2", 1005.0),
+                ],
+            )
+    finally:
+        conn.close()
+
+    core.set_fast("trigger-1", "auto")
+    core.set_fast("trigger-2", "auto")
+
+    # First turn-start write prunes at most `batch` oldest expired rows
+    assert core.wants_priority("trigger-1", api_call_count=1, now=1020.0) is True
+    conn = core._db()
+    try:
+        rows = conn.execute("SELECT session_id FROM turn_window").fetchall()
+    finally:
+        conn.close()
+    remaining = {row[0] for row in rows}
+    assert len(remaining) == extra_expired + 3  # 100 remaining expired + 2 active + trigger-1
+    assert {"active-1", "active-2", "trigger-1"} <= remaining
+    assert "exp-0000" not in remaining
+    assert f"exp-{batch - 1:04d}" not in remaining
+    assert f"exp-{batch:04d}" in remaining
+
+    # Active windows remain usable
+    assert core.wants_priority("trigger-1", api_call_count=2, now=1025.0) is True
+
+    # Second turn-start write drains the remaining expired rows while keeping active windows
+    assert core.wants_priority("trigger-2", api_call_count=1, now=1026.0) is True
+    conn = core._db()
+    try:
+        remaining_after = {row[0] for row in conn.execute("SELECT session_id FROM turn_window").fetchall()}
+    finally:
+        conn.close()
+    assert remaining_after == {"active-1", "active-2", "trigger-1", "trigger-2"}
+
+
+def test_settings_cache_bypasses_invalid_utf8_and_preserves_fallback(tmp_path, monkeypatch):
+    import hermes_cli.config as hcfg
+
+    home = tmp_path / "profile-bad-utf8"
+    cfg_path = _write_config(home, base_url=BASE, default_fast="on", mode="read_only")
+    monkeypatch.setenv("HERMES_HOME", str(home))
+
+    calls = 0
+    orig_loader = _install_file_config_loader(hcfg, monkeypatch)
+
+    def counting_loader():
+        nonlocal calls
+        calls += 1
+        return orig_loader()
+
+    monkeypatch.setattr(hcfg, "load_config_readonly", counting_loader)
+    mod = _load_package()
+    try:
+        core = mod.lbcore
+
+        # Warm both lbcore's cache and Hermes's last-known-good fallback
+        assert core.settings()["default_fast"] == "on"
+        assert core.settings()["default_fast"] == "on"
+        assert calls == 1
+
+        # Corrupt config.yaml with invalid UTF-8 bytes -> must not raise UnicodeDecodeError
+        cfg_path.write_bytes(b"plugins:\n  bad: \xff\xfe\n")
+        fallback_first = core.settings()
+        assert calls == 2
+        assert fallback_first["default_fast"] == "on"
+
+        # Repeated reads while still invalid UTF-8 continue bypassing cache cleanly
+        fallback_second = core.settings()
+        assert calls == 3
+        assert fallback_second["default_fast"] == "on"
+
+        # Restoring valid UTF-8 resumes normal caching
+        _write_config(home, base_url=BASE, default_fast="auto", mode="read_only")
+        recovered = core.settings()
+        assert calls == 4
+        assert recovered["default_fast"] == "auto"
+        assert core.settings()["default_fast"] == "auto"
+        assert calls == 4
+    finally:
+        _unload_package()
+
+
+def test_settings_cache_tracks_yaml_line_continued_and_escaped_env_refs(tmp_path, monkeypatch):
+    import hermes_cli.config as hcfg
+
+    home = tmp_path / "profile-yaml-escapes"
+    home.mkdir()
+    cfg_path = home / "config.yaml"
+    monkeypatch.setenv("HERMES_HOME", str(home))
+
+    calls = 0
+    orig_loader = _install_file_config_loader(hcfg, monkeypatch)
+
+    def counting_loader():
+        nonlocal calls
+        calls += 1
+        return orig_loader()
+
+    monkeypatch.setattr(hcfg, "load_config_readonly", counting_loader)
+    mod = _load_package()
+    try:
+        core = mod.lbcore
+        yaml_loads = 0
+        orig_load_yaml = core._load_yaml_document
+
+        def counting_yaml_load(text):
+            nonlocal yaml_loads
+            yaml_loads += 1
+            return orig_load_yaml(text)
+
+        monkeypatch.setattr(core, "_load_yaml_document", counting_yaml_load)
+
+        # 1) Double-quoted line-continued ${VAR} and escaped opening brace $\x7bVAR}
+        monkeypatch.setenv("TEST_LB_FAST_CONT", "on")
+        monkeypatch.setenv("TEST_LB_MODE_ESC", "read_only")
+        raw_yaml_cont = (
+            "plugins:\n"
+            "  entries:\n"
+            "    codex-lb:\n"
+            "      settings:\n"
+            "        base_urls:\n"
+            f"          - {BASE}\n"
+            '        default_fast: "$\\\n'
+            '          {TEST_LB_FAST_CONT}"\n'
+            '        mode: "$\\x7bTEST_LB_MODE_ESC}"\n'
+        )
+        assert "${TEST_LB_FAST_CONT}" not in raw_yaml_cont
+        assert "${TEST_LB_MODE_ESC}" not in raw_yaml_cont
+        cfg_path.write_text(raw_yaml_cont, encoding="utf-8")
+
+        assert core.settings()["default_fast"] == "on"
+        assert core.settings()["mode"] == "read_only"
+        assert calls == 1  # second call was a cache hit
+        assert yaml_loads == 1  # zero YAML parsing on cache hits
+
+        monkeypatch.setenv("TEST_LB_FAST_CONT", "off")
+        assert core.settings()["default_fast"] == "off"
+        assert calls == 2
+
+        monkeypatch.setenv("TEST_LB_MODE_ESC", "read_write")
+        assert core.settings()["mode"] == "read_write"
+        assert calls == 3
+
+        # 2) Escaped opening brace directly on default_fast flipping "on" -> "off"
+        monkeypatch.setenv("TEST_LB_FAST_ESC", "on")
+        raw_yaml_esc = (
+            "plugins:\n"
+            "  entries:\n"
+            "    codex-lb:\n"
+            "      settings:\n"
+            "        base_urls:\n"
+            f"          - {BASE}\n"
+            '        default_fast: "$\\x7bTEST_LB_FAST_ESC}"\n'
+            '        mode: "read_only"\n'
+        )
+        assert "${TEST_LB_FAST_ESC}" not in raw_yaml_esc
+        cfg_path.write_text(raw_yaml_esc, encoding="utf-8")
+
+        calls = 0
+        yaml_loads = 0
+        assert core.settings()["default_fast"] == "on"
+        assert core.settings()["default_fast"] == "on"
+        assert calls == 1
+        assert yaml_loads == 1
+
+        monkeypatch.setenv("TEST_LB_FAST_ESC", "off")
+        assert core.settings()["default_fast"] == "off"
+        assert calls == 2
+    finally:
+        _unload_package()
+
+
+def test_db_schema_heals_restored_wal_db_reusing_cached_schema_version(tmp_path, monkeypatch):
+    import plugins.plugin_storage as pstorage
+
+    home = tmp_path / "home-same-schema-ver"
+    home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+
+    ddl_runs = 0
+    orig_plugin_db = pstorage.plugin_db
+
+    def _bump():
+        nonlocal ddl_runs
+        ddl_runs += 1
+
+    monkeypatch.setattr(
+        pstorage, "plugin_db", lambda name, fn="data.db": _CountingConn(orig_plugin_db(name, fn), _bump)
+    )
+
+    mod = _load_package()
+    try:
+        core = mod.lbcore
+        core.set_fast("s1", "on")
+        assert ddl_runs == 1
+
+        db_path = home / "plugin-data" / core.PLUGIN_ID / "state.db"
+        orig_st = db_path.stat()
+        orig_ino = orig_st.st_ino
+
+        probe = sqlite3.connect(db_path)
+        try:
+            cached_ver = int(probe.execute("PRAGMA schema_version").fetchone()[0])
+        finally:
+            probe.close()
+        assert cached_ver > 0
+        assert (os.path.abspath(db_path), orig_st.st_dev, orig_ino, cached_ver) in core._INITIALIZED_DBS
+
+        # 1) Recreate a non-empty WAL DB on the exact same inode whose schema_version matches
+        # the cached value while fast_mode is absent.
+        with open(db_path, "wb"):
+            pass
+        for suffix in ("-wal", "-shm"):
+            sidecar = Path(str(db_path) + suffix)
+            if sidecar.exists():
+                sidecar.unlink()
+
+        rebuilt = sqlite3.connect(db_path)
+        try:
+            rebuilt.execute("PRAGMA journal_mode=WAL")
+            i = 0
+            while int(rebuilt.execute("PRAGMA schema_version").fetchone()[0]) < cached_ver:
+                rebuilt.execute(f"CREATE TABLE unrelated_{i} (id INTEGER)")
+                i += 1
+            rebuilt.commit()
+            assert int(rebuilt.execute("PRAGMA schema_version").fetchone()[0]) == cached_ver
+            tables = {
+                row[0] for row in rebuilt.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
+            }
+            assert "fast_mode" not in tables
+        finally:
+            rebuilt.close()
+
+        assert db_path.stat().st_ino == orig_ino
+        assert db_path.stat().st_size > 0
+
+        # Cached identity matches, yet sqlite_master check detects missing tables and heals immediately
+        assert core.get_fast("s1") == "off"
+        assert ddl_runs == 2
+
+        # Subsequent operations hit the healed cache without re-running DDL
+        core.set_fast("s2", "auto")
+        assert core.get_fast("s2") == "auto"
+        assert ddl_runs == 2
+
+        # 2) Restored legacy DB with all 6 schema objects and matching schema_version,
+        # but user_version == 0 and missing turn_id column -> heals and runs _migrate_db() cleanly.
+        probe2 = sqlite3.connect(db_path)
+        try:
+            healed_ver = int(probe2.execute("PRAGMA schema_version").fetchone()[0])
+        finally:
+            probe2.close()
+        assert (os.path.abspath(db_path), orig_st.st_dev, orig_ino, healed_ver) in core._INITIALIZED_DBS
+
+        with open(db_path, "wb"):
+            pass
+        for suffix in ("-wal", "-shm"):
+            sidecar = Path(str(db_path) + suffix)
+            if sidecar.exists():
+                sidecar.unlink()
+
+        legacy = sqlite3.connect(db_path)
+        try:
+            legacy.execute("PRAGMA journal_mode=WAL")
+            legacy.executescript(
+                "CREATE TABLE fast_mode (session_id TEXT PRIMARY KEY, mode TEXT NOT NULL, updated_at REAL NOT NULL);"
+                "CREATE TABLE tier_counts ("
+                "session_id TEXT NOT NULL, requested TEXT NOT NULL, served TEXT NOT NULL, "
+                "n INTEGER NOT NULL DEFAULT 0, last_at REAL NOT NULL, "
+                "PRIMARY KEY (session_id, requested, served));"
+                "CREATE INDEX idx_tier_counts_last_at ON tier_counts(last_at DESC);"
+                "CREATE TABLE turn_window (session_id TEXT PRIMARY KEY, opened_at REAL NOT NULL);"
+                "CREATE INDEX idx_turn_window_opened_at ON turn_window(opened_at);"
+                "CREATE TABLE redeem_log ("
+                "id INTEGER PRIMARY KEY AUTOINCREMENT, at REAL NOT NULL, account_alias TEXT NOT NULL, "
+                "ok INTEGER NOT NULL, detail TEXT NOT NULL);"
+            )
+            legacy.execute("INSERT INTO turn_window(session_id, opened_at) VALUES ('s-leg', 1000.0)")
+            legacy.execute(
+                "INSERT INTO tier_counts(session_id, requested, served, n, last_at) "
+                "VALUES ('s-leg', 'priority', 'literal:unknown', 1, 10.0)"
+            )
+            j = 0
+            while int(legacy.execute("PRAGMA schema_version").fetchone()[0]) < healed_ver:
+                legacy.execute(f"CREATE TABLE pad_{j} (id INTEGER)")
+                j += 1
+            legacy.commit()
+            assert int(legacy.execute("PRAGMA user_version").fetchone()[0]) == 0
+        finally:
+            legacy.close()
+
+        assert db_path.stat().st_ino == orig_ino
+        with closing(core._db()) as healed_conn:
+            assert healed_conn.execute("PRAGMA user_version").fetchone()[0] == core._SCHEMA_VERSION
+            turn_row = healed_conn.execute(
+                "SELECT opened_at, turn_id FROM turn_window WHERE session_id = 's-leg'"
+            ).fetchone()
+            assert turn_row == (1000.0, "")
+            assert healed_conn.execute(
+                "SELECT served FROM tier_counts WHERE session_id = 's-leg'"
+            ).fetchone() == ("literal:literal:unknown",)
+        assert ddl_runs == 3
+    finally:
+        _unload_package()
+
+
+def test_turn_window_pruning_preserves_turn_id_and_guards_missing_mid_turn_row(plugin):
+    core = plugin.core
+    core.set_fast("s-long", "auto")
+    core.set_fast("s-anon", "auto")
+    core.set_fast("s-other", "auto")
+    core.set_fast("s-missing", "auto")
+
+    # Missing row with turn_id never opens a window mid-turn (api_call_count != 1)
+    assert core.wants_priority("s-missing", api_call_count=3, now=1000.0, turn_id="t-mid") is False
+    assert core.wants_priority("s-missing", api_call_count=True, now=1000.0, turn_id="t-mid") is False
+
+    # Turn A opens at t=1000 and expires at t=1061; anonymous session also opened at t=900
+    assert core.wants_priority("s-anon", api_call_count=1, now=900.0) is True
+    assert core.wants_priority("s-long", api_call_count=1, now=1000.0, turn_id="tA") is True
+    assert core.wants_priority("s-long", api_call_count=2, now=1061.0, turn_id="tA") is False
+
+    # Another session opens at t=1601 (> 600s after t=1000): expired anonymous row is pruned,
+    # while s-long's turn_id="tA" row is preserved below _MAX_TURN_WINDOW_ROWS.
+    assert core.wants_priority("s-other", api_call_count=1, now=1601.0, turn_id="tOther") is True
+    with closing(core._db()) as conn:
+        rows = dict(conn.execute("SELECT session_id, turn_id FROM turn_window").fetchall())
+    assert "s-anon" not in rows
+    assert rows["s-long"] == "tA"
+    assert rows["s-other"] == "tOther"
+
+    # At t=1602, neither a mid-turn call (3) nor a call-1 retry reopens tA's priority window
+    assert core.wants_priority("s-long", api_call_count=3, now=1602.0, turn_id="tA") is False
+    assert core.wants_priority("s-long", api_call_count=1, now=1602.0, turn_id="tA") is False
+
+    # Even 25 hours later (t=91000), another session write does NOT time-evict s-long below cap
+    assert core.wants_priority("s-other", api_call_count=1, now=91000.0, turn_id="tOther2") is True
+    with closing(core._db()) as conn:
+        rows_25h = dict(conn.execute("SELECT session_id, turn_id FROM turn_window").fetchall())
+    assert rows_25h["s-long"] == "tA"
+    assert rows_25h["s-other"] == "tOther2"
+
+    # Both call 3 (t=91001) and call 1 retry (t=91002) for turn_id="tA" still return False
+    assert core.wants_priority("s-long", api_call_count=3, now=91001.0, turn_id="tA") is False
+    assert core.wants_priority("s-long", api_call_count=1, now=91002.0, turn_id="tA") is False
+
+    # A new turn_id on s-long opens a fresh priority window as expected
+    assert core.wants_priority("s-long", api_call_count=1, now=91003.0, turn_id="tB") is True
+
+
+def test_turn_window_evicts_excess_expired_turn_id_rows_above_cap_in_bounded_batches(plugin, monkeypatch):
+    core = plugin.core
+    monkeypatch.setattr(core, "_MAX_TURN_WINDOW_ROWS", 5)
+
+    batch = core._TURN_WINDOW_PRUNE_BATCH
+    extra = 40
+    total_old = batch + extra
+    now = 200_000.0
+    old_base = 1000.0
+    recent_expired_ts = now - core.AUTO_WINDOW_SECONDS - 10.0
+
+    with closing(core._db()) as conn, conn:
+        conn.executemany(
+            "INSERT INTO turn_window(session_id, opened_at, turn_id) VALUES (?, ?, ?)",
+            [
+                *[(f"old-turn-{i:04d}", old_base + i * 0.01, f"t-{i}") for i in range(total_old)],
+                ("recent-expired", recent_expired_ts, "t-recent-expired"),
+                ("active-1", now - 20.0, "t-active-1"),
+                ("active-2", now - 10.0, "t-active-2"),
+            ],
+        )
+
+    for sid in ("trig-a", "trig-b", "trig-c", "trig-d", "old-turn-0000"):
+        core.set_fast(sid, "auto")
+
+    # First write: excess > batch, so exactly `batch` oldest expired turn_id rows are evicted
+    assert core.wants_priority("trig-a", api_call_count=1, now=now, turn_id="t-trig-a") is True
+    with closing(core._db()) as conn:
+        remaining = {row[0] for row in conn.execute("SELECT session_id FROM turn_window").fetchall()}
+    assert len(remaining) == extra + 4  # 40 remaining old + recent-expired + 2 active + trig-a
+    assert {"recent-expired", "active-1", "active-2", "trig-a"} <= remaining
+    assert "old-turn-0000" not in remaining
+    assert f"old-turn-{batch - 1:04d}" not in remaining
+    assert f"old-turn-{batch:04d}" in remaining
+
+    # Evicted row still guards mid-turn calls (api_call_count != 1)
+    assert core.wants_priority("old-turn-0000", api_call_count=3, now=now + 0.5, turn_id="t-0") is False
+
+    # Second write: excess is 40 (<= batch), draining old-turn-* down to exactly _MAX_TURN_WINDOW_ROWS (5)
+    # while preserving active windows AND the most-recent expired turn_id row up to the cap.
+    assert core.wants_priority("trig-b", api_call_count=1, now=now + 1.0, turn_id="t-trig-b") is True
+    with closing(core._db()) as conn:
+        remaining_after = {row[0] for row in conn.execute("SELECT session_id FROM turn_window").fetchall()}
+    assert remaining_after == {"recent-expired", "active-1", "active-2", "trig-a", "trig-b"}
+
+    # Third write: recent-expired is now excess (6 > 5) and expired, so it is evicted leaving 5 active rows
+    assert core.wants_priority("trig-c", api_call_count=1, now=now + 2.0, turn_id="t-trig-c") is True
+    with closing(core._db()) as conn:
+        remaining_active_cap = {row[0] for row in conn.execute("SELECT session_id FROM turn_window").fetchall()}
+    assert remaining_active_cap == {"active-1", "active-2", "trig-a", "trig-b", "trig-c"}
+
+    # Fourth write: all 6 rows are active, so none are evicted even above _MAX_TURN_WINDOW_ROWS
+    assert core.wants_priority("trig-d", api_call_count=1, now=now + 3.0, turn_id="t-trig-d") is True
+    with closing(core._db()) as conn:
+        remaining_all_active = {row[0] for row in conn.execute("SELECT session_id FROM turn_window").fetchall()}
+    assert remaining_all_active == {"active-1", "active-2", "trig-a", "trig-b", "trig-c", "trig-d"}
+
+
+def test_turn_window_prunes_anonymous_before_named_within_combined_batch_budget(plugin, monkeypatch):
+    core = plugin.core
+    monkeypatch.setattr(core, "_MAX_TURN_WINDOW_ROWS", 5)
+
+    batch = core._TURN_WINDOW_PRUNE_BATCH
+    now = 200_000.0
+    anon_old_count = batch - 10
+    named_old_count = 20
+
+    with closing(core._db()) as conn, conn:
+        conn.executemany(
+            "INSERT INTO turn_window(session_id, opened_at, turn_id) VALUES (?, ?, ?)",
+            [
+                *[(f"anon-{i:04d}", 100.0 + i * 0.01, "") for i in range(anon_old_count)],
+                *[(f"named-{i:04d}", 200.0 + i * 0.01, f"t-{i}") for i in range(named_old_count)],
+            ],
+        )
+
+    core.set_fast("trig-mix", "auto")
+    assert core.wants_priority("trig-mix", api_call_count=1, now=now, turn_id="t-mix") is True
+
+    with closing(core._db()) as conn:
+        remaining = {row[0] for row in conn.execute("SELECT session_id FROM turn_window").fetchall()}
+    # Total deleted in one write is bounded by batch: all (batch - 10) anon rows + 10 oldest named rows
+    assert all(f"anon-{i:04d}" not in remaining for i in range(anon_old_count))
+    assert all(f"named-{i:04d}" not in remaining for i in range(10))
+    assert all(f"named-{i:04d}" in remaining for i in range(10, named_old_count))
+    assert "trig-mix" in remaining
+    assert len(remaining) == (named_old_count - 10) + 1
+
+
+def test_tier_summary_tied_timestamp_prefers_priority_over_none_for_session_and_global(plugin):
+    core = plugin.core
+    with closing(core._db()) as conn, conn:
+        conn.executemany(
+            "INSERT INTO tier_counts(session_id, requested, served, n, last_at) VALUES (?, ?, ?, ?, ?)",
+            [
+                ("s1", "none", "default", 1, 100.0),
+                ("s1", "priority", "priority", 1, 100.0),
+            ],
+        )
+
+    expected = {"requested": "priority", "served": "priority", "at": 100.0}
+    assert core.tier_summary("s1")["last"] == expected
+    assert core.tier_summary()["last"] == expected
+
+    with closing(core._db()) as conn, conn:
+        conn.execute("DELETE FROM tier_counts")
+        conn.executemany(
+            "INSERT INTO tier_counts(session_id, requested, served, n, last_at) VALUES (?, ?, ?, ?, ?)",
+            [
+                ("s1", "none", "default", 1, 200.0),
+                ("s2", "priority", "priority", 1, 200.0),
+            ],
+        )
+
+    assert core.tier_summary()["last"] == {"requested": "priority", "served": "priority", "at": 200.0}
+    assert core.tier_summary("s1")["last"] == {"requested": "none", "served": "default", "at": 200.0}
+    assert core.tier_summary("s2")["last"] == {"requested": "priority", "served": "priority", "at": 200.0}
