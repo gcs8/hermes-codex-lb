@@ -16,6 +16,8 @@ import { jsx, jsxs } from 'react/jsx-runtime'
 const ID = 'codex-lb'
 const PATH = '/codex-lb'
 const POLL_MS = 60000
+const UNCONFIGURED_POLL_MS = 300000
+const STALE_MS = 30000
 const LITERAL_PREFIX = 'literal:'
 
 let rest = null
@@ -107,14 +109,54 @@ function redeemDescription(credit, nowMs = Date.now()) {
   return `This spends the banked reset for ${account}${expiryClause} now and resets its usage window. It can't be undone.`
 }
 
+function isNotFoundError(error) {
+  if (!error) return false
+  const status = error.status ?? error.statusCode ?? error.response?.status
+  if (status === 404) return true
+  const message = error instanceof Error ? error.message : String(error)
+  return (
+    /no such api endpoint/i.test(message) ||
+    /endpoint is likely missing/i.test(message) ||
+    /(?:^\s*|error:\s*)404\b/i.test(message)
+  )
+}
+
+function isConfiguredStatus(status) {
+  return Boolean(status?.data?.configured) && !isNotFoundError(status?.error)
+}
+
+function statusRefetchInterval(query) {
+  if (isNotFoundError(query?.state?.error)) return false
+  if (query?.state?.data?.configured === false) return UNCONFIGURED_POLL_MS
+  return POLL_MS
+}
+
+function pollRefetchInterval(query) {
+  return isNotFoundError(query?.state?.error) ? false : POLL_MS
+}
+
+function retryUnlessNotFound(failureCount, error) {
+  return !isNotFoundError(error) && failureCount < 1
+}
+
 function useStatus() {
-  return useQuery({ queryKey: [ID, 'status'], queryFn: () => rest('/status'), refetchInterval: POLL_MS, retry: 1 })
+  return useQuery({
+    queryKey: [ID, 'status'],
+    queryFn: () => rest('/status'),
+    refetchInterval: statusRefetchInterval,
+    staleTime: STALE_MS,
+    retry: retryUnlessNotFound
+  })
 }
 
 function useUsage(enabled = true) {
   return useQuery({
-    queryKey: [ID, 'usage'], queryFn: () => rest('/usage'), enabled,
-    refetchInterval: POLL_MS, staleTime: 30000, retry: 1
+    queryKey: [ID, 'usage'],
+    queryFn: () => rest('/usage'),
+    enabled,
+    refetchInterval: pollRefetchInterval,
+    staleTime: STALE_MS,
+    retry: retryUnlessNotFound
   })
 }
 
@@ -223,9 +265,16 @@ function TierSection({ tiers }) {
   })
 }
 
-function CreditsSection({ canRedeem }) {
+function CreditsSection({ canRedeem, enabled = true }) {
   const client = useQueryClient()
-  const credits = useQuery({ queryKey: [ID, 'credits'], queryFn: () => rest('/reset-credits'), refetchInterval: POLL_MS, retry: 1 })
+  const credits = useQuery({
+    queryKey: [ID, 'credits'],
+    queryFn: () => rest('/reset-credits'),
+    enabled,
+    refetchInterval: pollRefetchInterval,
+    staleTime: STALE_MS,
+    retry: retryUnlessNotFound
+  })
   const [pending, setPending] = useState(null)
   const redeem = useMutation({
     mutationFn: credit => rest('/reset-credits/redeem', {
@@ -250,7 +299,7 @@ function CreditsSection({ canRedeem }) {
   isPendingRef.current = Boolean(redeem.isPending)
   const isRedeemBusy = () => isPendingRef.current || inFlightRef.current
 
-  const allowRedeem = Boolean(canRedeem) && credits.data?.can_redeem !== false
+  const allowRedeem = Boolean(enabled) && Boolean(canRedeem) && credits.data?.can_redeem !== false
   const list = Array.isArray(credits.data?.credits)
     ? credits.data.credits.filter(item => item && typeof item === 'object')
     : []
@@ -363,7 +412,8 @@ function CreditsSection({ canRedeem }) {
 function CodexLbPage() {
   const client = useQueryClient()
   const status = useStatus()
-  const usage = useUsage(Boolean(status.data?.configured))
+  const configured = isConfiguredStatus(status)
+  const usage = useUsage(configured)
   const [refreshing, setRefreshing] = useState(false)
   const isRefreshing = refreshing || Boolean(status.isFetching) || Boolean(usage.isFetching)
 
@@ -475,7 +525,7 @@ function CodexLbPage() {
           jsx(PoolSection, { usage: usage.data, loading: Boolean(usage.isLoading) }),
           jsx(TierSection, { tiers: status.data.tiers }),
           jsx(TotalsSection, { usage: usage.data, loading: Boolean(usage.isLoading) }),
-          jsx(CreditsSection, { canRedeem: status.data.mode === 'read_write' })
+          jsx(CreditsSection, { canRedeem: status.data.mode === 'read_write', enabled: configured })
         ]
       }),
       jsx('p', {
@@ -488,8 +538,9 @@ function CodexLbPage() {
 
 function CodexLbChip() {
   const status = useStatus()
-  const usage = useUsage(Boolean(status.data?.configured))
-  if (status.isError && !status.data?.configured) {
+  const configured = isConfiguredStatus(status)
+  const usage = useUsage(configured)
+  if (status.isError && !status.data?.configured && !isNotFoundError(status.error)) {
     const err = errorText(status.error)
     return jsx(Tip, {
       label: `codex-lb status error: ${err}`,
@@ -502,7 +553,7 @@ function CodexLbChip() {
       })
     })
   }
-  if (!status.data?.configured) return null
+  if (!configured) return null
   const pool = usage.data?.pool_remaining_percent
   const primary = pool?.primary
   const secondary = pool?.secondary

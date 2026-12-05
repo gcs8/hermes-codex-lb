@@ -3,7 +3,7 @@
 The desktop half calls these through ``ctx.rest``. The codex-lb API key stays here, in the
 gateway process; the renderer only receives numbers and masked account names.
 
-The routes are plain ``def``: ``lbcore`` talks to codex-lb with blocking ``urllib`` (10 s
+The routes are plain ``def``: ``lbcore`` talks to codex-lb with blocking HTTP calls (10 s
 timeout, two calls on a redeem), so FastAPI must run them in its threadpool rather than on
 the event loop the dashboard and gateway share (gcs8/hermes-codex-lb#9).
 """
@@ -80,8 +80,10 @@ def usage() -> dict:
 @router.get("/reset-credits")
 def reset_credits() -> dict:
     with _dashboard_errors():
-        credits = lbcore.reset_credits()
-        can_redeem = lbcore.mode() == "read_write"
+        cfg = lbcore.settings()
+        with lbcore.using_settings(cfg):
+            credits = lbcore.reset_credits()
+        can_redeem = lbcore.mode(cfg) == "read_write"
         response = {"credits": credits, "can_redeem": can_redeem}
         try:
             response["history"] = lbcore.redeem_history()

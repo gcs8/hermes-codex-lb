@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import http.client
 import importlib.util
 import io
 import json
@@ -10,8 +11,8 @@ import os
 import sqlite3
 import sys
 import threading
-import urllib.error
 from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -39,6 +40,7 @@ def api(tmp_path, monkeypatch):
     (tmp_path / ".hermes").mkdir()
     mod = _load_dashboard()
     core = mod.lbcore
+    core.clear_caches()
     cfg = {"base_urls": ["http://lb.test/v1"], "mode": "read_only"}
     monkeypatch.setattr(core, "settings", lambda: dict(cfg))
     monkeypatch.setattr(core, "api_key", lambda: "k")
@@ -47,8 +49,11 @@ def api(tmp_path, monkeypatch):
     )
     app = FastAPI()
     app.include_router(mod.router, prefix="/api/plugins/codex-lb")
-    with TestClient(app) as client:
-        yield client, core, cfg
+    try:
+        with TestClient(app) as client:
+            yield client, core, cfg
+    finally:
+        core.clear_caches()
 
 
 def test_status_and_usage(api, monkeypatch):
@@ -221,8 +226,31 @@ def test_history_projects_existing_success_details(api):
     assert [json.loads(row["detail"]) for row in history] == [{}, public]
 
 
-def mock_response(monkeypatch, body):
-    monkeypatch.setattr("urllib.request.OpenerDirector.open", Mock(return_value=io.BytesIO(body)))
+class _FakeResponse:
+    def __init__(self, body: bytes, status: int = 200) -> None:
+        self._stream = io.BytesIO(body)
+        self.status = status
+        self.chunked = False
+        self.length = len(body)
+        self.will_close = True
+
+    def read(self, amt: int | None = None) -> bytes:
+        return self._stream.read(amt)
+
+    def isclosed(self) -> bool:
+        return self._stream.closed
+
+    def close(self) -> None:
+        self._stream.close()
+
+
+def mock_response(monkeypatch, body, status=200):
+    monkeypatch.setattr(http.client.HTTPConnection, "request", Mock())
+    monkeypatch.setattr(
+        http.client.HTTPConnection,
+        "getresponse",
+        Mock(side_effect=lambda *a, **k: _FakeResponse(body, status)),
+    )
 
 
 def post_redeem(client, redeem_id="r"):
@@ -264,8 +292,7 @@ def test_redeem_requires_upstream_confirmation(api, monkeypatch, result):
 def test_redeem_preserves_upstream_http_error(api, monkeypatch, status):
     client, core, cfg = api
     cfg["mode"] = "read_write"
-    error = urllib.error.HTTPError("http://lb.test/v1/reset-credit", status, "unavailable", {}, None)
-    monkeypatch.setattr("urllib.request.OpenerDirector.open", Mock(side_effect=error))
+    mock_response(monkeypatch, b"", status=status)
     audit = Mock(side_effect=OSError())
     monkeypatch.setattr(core, "log_redeem", audit)
     response = post_redeem(client)
@@ -291,10 +318,14 @@ def test_usage_requires_configuration(api, monkeypatch, missing):
     assert client.get("/api/plugins/codex-lb/usage").status_code == 503
 
 
-@pytest.mark.parametrize("error", [TimeoutError(), urllib.error.URLError(TimeoutError())])
-def test_usage_timeout(api, monkeypatch, error):
+@pytest.mark.parametrize("phase", ["request", "getresponse"])
+def test_usage_timeout(api, monkeypatch, phase):
     client, _, _ = api
-    monkeypatch.setattr("urllib.request.OpenerDirector.open", Mock(side_effect=error))
+    if phase == "request":
+        monkeypatch.setattr(http.client.HTTPConnection, "request", Mock(side_effect=TimeoutError()))
+    else:
+        monkeypatch.setattr(http.client.HTTPConnection, "request", Mock())
+        monkeypatch.setattr(http.client.HTTPConnection, "getresponse", Mock(side_effect=TimeoutError()))
     assert client.get("/api/plugins/codex-lb/usage").status_code == 504
 
 
@@ -398,3 +429,167 @@ def test_redeem_success_unknown_and_upstream_error(api, monkeypatch):
     monkeypatch.setattr(core, "reset_credits", lambda: (_ for _ in ()).throw(core.CodexLbError("unreachable")))
     credits_err = client.get("/api/plugins/codex-lb/reset-credits")
     assert credits_err.status_code == 502
+
+
+def test_reset_credits_loads_settings_once(tmp_path, monkeypatch):
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            body = json.dumps(
+                [
+                    {
+                        "account_id": "a",
+                        "email": "someone@example.com",
+                        "redeem_id": "r",
+                        "expiredAt": "2026-10-20T00:00:00Z",
+                    }
+                ]
+            ).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    core = None
+    try:
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes"))
+        (tmp_path / ".hermes").mkdir()
+        mod = _load_dashboard()
+        core = mod.lbcore
+        core.clear_caches()
+        cfg = {"base_urls": [f"http://127.0.0.1:{srv.server_address[1]}/v1"], "mode": "read_write"}
+        settings_calls = 0
+
+        def counting_settings():
+            nonlocal settings_calls
+            settings_calls += 1
+            return dict(cfg)
+
+        monkeypatch.setattr(core, "settings", counting_settings)
+        monkeypatch.setattr(core, "api_key", lambda: "test-key")
+        app = FastAPI()
+        app.include_router(mod.router, prefix="/api/plugins/codex-lb")
+        with TestClient(app) as client:
+            resp = client.get("/api/plugins/codex-lb/reset-credits")
+            assert resp.status_code == 200
+            body = resp.json()
+            assert body["can_redeem"] is True
+            assert body["credits"][0]["account"] == "so…@example.com"
+            assert settings_calls == 1
+    finally:
+        if core is not None:
+            core.clear_caches()
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=5)
+
+
+def test_malformed_proxy_url_returns_502(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes"))
+    (tmp_path / ".hermes").mkdir()
+    monkeypatch.delenv("no_proxy", raising=False)
+    monkeypatch.delenv("NO_PROXY", raising=False)
+    monkeypatch.setenv("http_proxy", "http://[::1")
+
+    mod = _load_dashboard()
+    core = mod.lbcore
+    core.clear_caches()
+    cfg = {"base_urls": ["http://lb.test/v1"], "mode": "read_only"}
+    monkeypatch.setattr(core, "settings", lambda: dict(cfg))
+    monkeypatch.setattr(core, "api_key", lambda: "test-key")
+    app = FastAPI()
+    app.include_router(mod.router, prefix="/api/plugins/codex-lb")
+    try:
+        with TestClient(app) as client:
+            resp = client.get("/api/plugins/codex-lb/usage")
+            assert resp.status_code == 502
+            assert "unreachable" in resp.json()["detail"]
+    finally:
+        core.clear_caches()
+
+
+def test_invalid_proxy_hostname_returns_502(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes"))
+    (tmp_path / ".hermes").mkdir()
+    monkeypatch.delenv("no_proxy", raising=False)
+    monkeypatch.delenv("NO_PROXY", raising=False)
+    monkeypatch.setenv("http_proxy", "http://bad host:8080")
+
+    mod = _load_dashboard()
+    core = mod.lbcore
+    core.clear_caches()
+    cfg = {"base_urls": ["http://lb.test/v1"], "mode": "read_only"}
+    monkeypatch.setattr(core, "settings", lambda: dict(cfg))
+    monkeypatch.setattr(core, "api_key", lambda: "test-key")
+    app = FastAPI()
+    app.include_router(mod.router, prefix="/api/plugins/codex-lb")
+    try:
+        with TestClient(app) as client:
+            resp = client.get("/api/plugins/codex-lb/usage")
+            assert resp.status_code == 502
+            assert "unreachable" in resp.json()["detail"]
+    finally:
+        core.clear_caches()
+
+
+def test_proxy_url_with_edge_control_chars_returns_502_without_contacting_proxy(tmp_path, monkeypatch):
+    proxy_hits = 0
+
+    class ProxyHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            nonlocal proxy_hits
+            proxy_hits += 1
+            body = json.dumps({"pool_remaining_percent": {"primary": 50.0}}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), ProxyHandler)
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    core = None
+    try:
+        proxy_url = f"http://127.0.0.1:{srv.server_address[1]}"
+
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes"))
+        (tmp_path / ".hermes").mkdir()
+        monkeypatch.delenv("no_proxy", raising=False)
+        monkeypatch.delenv("NO_PROXY", raising=False)
+        monkeypatch.delenv("HTTP_PROXY", raising=False)
+
+        mod = _load_dashboard()
+        core = mod.lbcore
+        core.clear_caches()
+        cfg = {"base_urls": ["http://lb.test/v1"], "mode": "read_only"}
+        monkeypatch.setattr(core, "settings", lambda: dict(cfg))
+        monkeypatch.setattr(core, "api_key", lambda: "test-key")
+        app = FastAPI()
+        app.include_router(mod.router, prefix="/api/plugins/codex-lb")
+        with TestClient(app) as client:
+            for bad_proxy in (f"{proxy_url}\n", f"\t{proxy_url}"):
+                monkeypatch.setenv("http_proxy", bad_proxy)
+                resp = client.get("/api/plugins/codex-lb/usage")
+                assert resp.status_code == 502
+                assert "unreachable" in resp.json()["detail"]
+        assert proxy_hits == 0
+    finally:
+        if core is not None:
+            core.clear_caches()
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=5)

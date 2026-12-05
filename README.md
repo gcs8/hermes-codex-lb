@@ -53,7 +53,12 @@ The same settings live in `config.yaml` under `plugins.entries.codex-lb.settings
 ## What it does on your machine (disclosure)
 
 - **Network:** HTTP requests to `base_urls[0]` (the first configured codex-lb base URL) for
-  `/v1/usage` and `/v1/reset-credit`, with the API key you set. Nothing else.
+  `/v1/usage` and `/v1/reset-credit`, with the API key you set, and no other endpoints.
+  Management requests honor standard environment proxy variables (`HTTP_PROXY`, `HTTPS_PROXY`,
+  `NO_PROXY`). Plain `http://` base URLs routed through a configured proxy send the request
+  (including the `Authorization: Bearer` header) to that proxy; `https://` base URLs tunnel
+  end-to-end via HTTP `CONNECT` through an HTTP proxy; an `https://` proxy to an `https://`
+  base URL is rejected. Set `NO_PROXY` (or unset proxy vars) to bypass proxies.
 - **Model requests:** adds `service_tier: "priority"` to requests bound for any configured URL in
   `base_urls`, only while fast mode is on for that session. The priority tier uses more of your
   subscription quota.
