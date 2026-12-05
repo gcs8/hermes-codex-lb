@@ -11,12 +11,13 @@ requires_hermes: ">=0.22.0"
 provides_tools: []
 provides_hooks: []
 provides_middleware: [llm_request, llm_execution]
+provides_commands: [lbfast]
 config_schema:
   base_urls:
     type: list
     default: []
     label: "codex-lb base URLs"
-    description: "The /v1 URLs of your codex-lb gateway, exactly as your Hermes provider uses them (e.g. http://codex-lb.local:2455/v1). Only requests to these URLs are touched."
+    description: "The /v1 URLs of your codex-lb gateway, exactly as your Hermes provider uses them (e.g. http://codex-lb.example:2455/v1). Only requests to these URLs are touched."
   default_fast:
     type: str
     choices: ["off", "on", "auto"]

@@ -1,10 +1,13 @@
 # Hook probe: Hermes v0.22.0
 
-Question: can a plain user plugin, using only documented APIs, set `service_tier` on
-requests to a codex-lb (`codex_responses`) provider and read back the tier it was served,
-in every runtime Hermes Desktop uses?
+Question: can a plain user plugin, without patching Hermes core, set `service_tier` on
+requests to a codex-lb (`codex_responses`) provider and read back the tier reported on the
+response, in every runtime Hermes Desktop uses?
 
-Answer: **yes.** No Hermes core change is needed for the fast toggle or served-tier tracking.
+Answer: **yes.** No Hermes core change is needed for the fast toggle or reported-tier tracking
+(with one private-API caveat: slash commands read the active session id via Hermes's internal
+`gateway.session_context.get_session_env("HERMES_SESSION_ID")` because no public command-context
+session-id API exists yet).
 
 ## How it was run
 
@@ -18,7 +21,8 @@ scripts/run_tests.sh --include-integration tests/e2e/core/providers/test_zz_code
 It writes a real plugin into a disposable `HERMES_HOME/plugins/`, enables it, and drives real
 Hermes processes against Hermes's fake Responses server (`tests/fakes/providers/openai_responses.py`),
 which validates every request against the OpenAI SDK schema. The fake was patched to answer every
-response with `service_tier: "default"`, the way codex-lb 1.25.0-beta.9 downgrades priority.
+response with `service_tier: "default"`, matching how the ChatGPT subscription backend reports
+`default` even when `priority` is applied (gcs8/codex-lb#3).
 
 ## Results (`results-v0.22.0.jsonl`)
 

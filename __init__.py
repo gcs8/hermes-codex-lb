@@ -78,7 +78,7 @@ def _session_id() -> str:
 
 
 def _tier_word(tier: str) -> str:
-    return "none" if tier == lbcore.UNKNOWN_TIER else tier
+    return lbcore.format_served_tier(tier)
 
 
 def _status_text(session_id: str) -> str:

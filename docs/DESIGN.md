@@ -1,31 +1,34 @@
 # hermes-codex-lb design
 
-Status: draft, nothing implemented yet.
+Status: shipped (v0.1.0, pre-release).
 
 ## Goal
 
 Make a [codex-lb](https://github.com/Soju06/codex-lb) gateway visible and controllable from Hermes:
 
 1. Choose fast mode (OpenAI priority tier) per session for requests routed to codex-lb.
-2. Show what codex-lb actually served: requested vs served tier, cache hits, errors.
+2. Show what codex-lb reported: requested vs reported tier, key totals, and cache share.
 3. Show pool health in the desktop app: 5h / weekly window usage, resets, credits.
 
 Hermes core deliberately sends `service_tier` only to first-party endpoints
 (NousResearch/hermes-agent#78097, closed not planned). A plugin is the supported
 way for a user to opt their own gateway in.
 
-## Public surfaces used (Hermes >= 0.22.0)
+## Surfaces used (Hermes >= 0.22.0)
 
-All of these are documented plugin APIs. No core patching (catalog rule 9).
+Most of these are documented plugin APIs, with one private-API caveat: `/lbfast` reads the
+active session id through `gateway.session_context.bound_session_env("HERMES_SESSION_ID")`
+(with no process-environment fallback) because Hermes does not yet expose a public command-context
+session-id API (`hermes plugins validate` warns on this import). No core patching (catalog rule 9).
 
 | Need | Surface | Notes |
 |---|---|---|
 | Add `service_tier: priority` to codex-lb requests | `ctx.register_middleware("llm_request", ...)` | Receives `request`, `provider`, `base_url`, `session_id`; returns `{"request": {...}}`. Only touches requests whose `base_url` matches a configured codex-lb URL. |
-| Read the tier the response was served at | `ctx.register_middleware("llm_execution", ...)` | Wraps the provider call; reads `service_tier` off the returned response. The `post_api_request` hook payload doesn't carry the served tier (raw usage is stripped), so the execution wrapper is the public way to see it. Verified on v0.22.0: docs/probes/. |
-| Per-session switch | `ctx.register_command("lbfast", ...)` | `/lbfast on|off|auto|status`. Under turn isolation the command runs in the parent process and requests run in the compute-host child, so state lives in `plugin_db("codex-lb")` (SQLite) keyed by `HERMES_SESSION_ID`, never in memory. |
-| Usage numbers | codex-lb `GET /v1/usage` with a proxy API key | Totals, credit limits, primary/secondary pool windows. |
+| Read the tier the response reported | `ctx.register_middleware("llm_execution", ...)` | Wraps the provider call; reads `service_tier` off the returned response. The `post_api_request` hook payload doesn't carry the reported tier (raw usage is stripped), so the execution wrapper is the public way to see it. Verified on v0.22.0: docs/probes/. |
+| Per-session switch | `ctx.register_command("lbfast", ...)` | `/lbfast on|off|auto|status`. Under turn isolation the command runs in the parent process and requests run in the compute-host child, so state lives in `plugin_db("codex-lb", "state.db")` (SQLite) keyed by `HERMES_SESSION_ID` (read via `gateway.session_context`), never in memory. |
+| Usage numbers | codex-lb `GET /v1/usage` with a proxy API key | Totals, credit limits, primary/secondary pool windows (queried against `base_urls[0]`). |
 | Per-account / error detail | codex-lb `GET /v1/lb/summary` | Doesn't exist yet: gcs8/codex-lb#1 (read-only, key-scoped, off by default). |
-| Desktop UI | `desktop/plugin.js` via `@hermes/plugin-sdk` | Status-bar chip (pool %, fast on/off, last served tier) and a pane. Data comes from the plugin's Python backend (`ctx.rest`), so the API key never reaches the renderer. |
+| Desktop UI | `desktop/plugin.js` via `@hermes/plugin-sdk` | Status-bar chip (5h/weekly pool remaining % with status dot and fast-request count tooltip) and a Codex-LB page. Data comes from the plugin's Python backend (`ctx.rest`), so the API key never reaches the renderer. |
 
 ## Package layout (one install, both halves)
 
@@ -34,24 +37,26 @@ Per the Desktop plugin SDK's "one package, both SDKs" pattern:
 ```
 hermes-codex-lb/
 ├── plugin.yaml            # agent half: middleware, /lbfast, config_schema
-├── __init__.py
+├── __init__.py            # middleware and /lbfast slash command
+├── lbcore.py              # shared config, SQLite state, and codex-lb HTTP client
 ├── dashboard/
 │   ├── manifest.json      # { "name": "codex-lb", "api": "plugin_api.py" }
 │   └── plugin_api.py      # backend routes /api/plugins/codex-lb/*; holds the API key
 └── desktop/
-    └── plugin.js          # page + sidebar nav, status chip, settings page
+    └── plugin.js          # page + sidebar nav and status-bar chip
 ```
 
 The renderer never sees the key; it calls `ctx.rest(...)` and the Python backend talks to codex-lb.
 
 ## Desktop UI
 
-- **Page** (`ROUTES_AREA` + `SIDEBAR_NAV_AREA` row "Codex-LB"): pool windows, resets, credits,
-  served-tier counts, and (v2) per-account detail, errors, cache and model mix. The goal is
-  that you don't need to open the codex-lb dashboard for day-to-day stats.
-- **Status-bar chip**: pool %, fast on/off, last served tier.
-- **Settings** go in Settings → Plugins via `ctx.registerSettingsPage` (the SDK says not to
-  build a separate preferences pane).
+- **Page** (`ROUTES_AREA` + `SIDEBAR_NAV_AREA` row "Codex-LB"): pool windows, banked reset
+  credits, key totals, requested vs reported tier counts, and (v2) per-account detail, errors,
+  and model mix. The goal is that you don't need to open the codex-lb dashboard for day-to-day stats.
+- **Status-bar chip**: 5h and weekly pool remaining % (with status dot), tooltip with
+  priority-request count, and click-to-open navigation to the Codex-LB page.
+- **Settings** live in Settings → Plugins → codex-lb via `plugin.yaml`'s `config_schema`
+  (no separate preferences pane).
 - Built from the SDK UI kit (`Button`, `Badge`, `StatusDot`, `ConfirmDialog`, ...), styled with
   theme variables only, data via the shared React Query client.
 
@@ -61,7 +66,7 @@ The renderer never sees the key; it calls `ctx.rest(...)` and the Python backend
 
 | | read_only | read_write |
 |---|---|---|
-| Pool usage, credits, served tier, stats page | yes | yes |
+| Pool usage, credits, reported tier, stats page | yes | yes |
 | List banked reset credits (`GET /v1/reset-credit`) | yes | yes |
 | Redeem a reset credit (`POST /v1/reset-credit`) | no | yes, human-confirmed |
 | Fast-tier toggle | yes | yes |
@@ -93,7 +98,7 @@ plugins:
       settings:
         base_urls: ["http://codex-lb.example:2455/v1"]   # which providers count as codex-lb
         default_fast: off        # off | on | auto
-        usage_poll_seconds: 60
+        mode: read_only          # read_only | read_write
 ```
 
 The API key for `/v1/usage` is a `config_schema` secret read with

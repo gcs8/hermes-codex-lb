@@ -49,8 +49,11 @@ def _tier_rows(h: Home) -> list[tuple]:
     db = h.hermes_home / "plugin-data" / "codex-lb" / "state.db"
     if not db.exists():
         return []
-    with sqlite3.connect(db) as conn:
+    conn = sqlite3.connect(db)
+    try:
         return conn.execute("SELECT requested, served, n FROM tier_counts ORDER BY requested").fetchall()
+    finally:
+        conn.close()
 
 
 def _turn(gw, sid: str, text: str, expect: str) -> None:
@@ -59,7 +62,7 @@ def _turn(gw, sid: str, text: str, expect: str) -> None:
     start = len(gw.events)
     reply = gw.call("prompt.submit", {"session_id": sid, "text": text})
     assert reply.get("status") in ("streaming", "queued"), reply
-    gw.wait_event(
+    done = gw.wait_event(
         lambda e: (
             e.get("type") == "message.complete"
             and e.get("session_id") == sid
@@ -75,7 +78,7 @@ def _turn(gw, sid: str, text: str, expect: str) -> None:
             and (e.get("payload") or {}).get("running") is False
         ),
         60,
-        start,
+        done["_i"] + 1,
     )
 
 
@@ -91,7 +94,7 @@ def test_lbfast_controls_wire_tier_and_records_served(tmp_path, isolation):
             on = gw.call("slash.exec", {"session_id": sid, "command": "/lbfast on"})
             _turn(gw, sid, "second", "TWO")  # fast on
             status = gw.call("slash.exec", {"session_id": sid, "command": "/lbfast status"})
-            gw.call("slash.exec", {"session_id": sid, "command": "/lbfast off"})
+            off = gw.call("slash.exec", {"session_id": sid, "command": "/lbfast off"})
             _turn(gw, sid, "third", "THREE")  # off again
         finally:
             gw.close()
@@ -99,9 +102,13 @@ def test_lbfast_controls_wire_tier_and_records_served(tmp_path, isolation):
         tiers = [b.get("service_tier") for b in srv.main_requests()]
         invalid = srv.invalid_requests()
     # Hermes 0.22.0 replays assistant history in a form the fake's SDK schema rejects from the
-    # third request on, with or without this plugin (control run). Only tier-related errors count.
-    assert not [e for _, e in invalid if "service_tier" in e], invalid
+    # third request on, with or without this plugin (control run). Turns 1-2 must have zero schema
+    # errors, and no turn may have a service_tier error.
+    assert not [(i, e) for i, e in invalid if i < 2], invalid
+    assert not [(i, e) for i, e in invalid if "service_tier" in e], invalid
     assert "on for this session" in json.dumps(on), (on, tail)
+    assert "off for this session" in json.dumps(off), (off, tail)
     assert tiers == [None, "priority", None], (tiers, tail)
     assert "reported tier for 1 priority request(s): 1 default" in json.dumps(status), status
-    assert ("priority", "default", 1) in _tier_rows(h), _tier_rows(h)
+    rows = _tier_rows(h)
+    assert rows == [("none", "default", 2), ("priority", "default", 1)], rows
