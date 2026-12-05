@@ -2417,8 +2417,8 @@ def test_turn_window_pruning_preserves_turn_id_and_guards_missing_mid_turn_row(p
     assert core.wants_priority("s-long", api_call_count=1, now=1000.0, turn_id="tA") is True
     assert core.wants_priority("s-long", api_call_count=2, now=1061.0, turn_id="tA") is False
 
-    # Another session opens at t=1601 (> 600s after t=1000): anonymous row is pruned,
-    # while s-long's turn_id="tA" row is preserved within the 24h retention horizon.
+    # Another session opens at t=1601 (> 600s after t=1000): expired anonymous row is pruned,
+    # while s-long's turn_id="tA" row is preserved below _MAX_TURN_WINDOW_ROWS.
     assert core.wants_priority("s-other", api_call_count=1, now=1601.0, turn_id="tOther") is True
     with closing(core._db()) as conn:
         rows = dict(conn.execute("SELECT session_id, turn_id FROM turn_window").fetchall())
@@ -2430,51 +2430,108 @@ def test_turn_window_pruning_preserves_turn_id_and_guards_missing_mid_turn_row(p
     assert core.wants_priority("s-long", api_call_count=3, now=1602.0, turn_id="tA") is False
     assert core.wants_priority("s-long", api_call_count=1, now=1602.0, turn_id="tA") is False
 
-    # After 25 hours (> 24h retention), another write prunes s-long's ancient turn_id row
-    later = 1000.0 + 25 * 3600.0
-    assert core.wants_priority("s-other", api_call_count=1, now=later, turn_id="tOther2") is True
+    # Even 25 hours later (t=91000), another session write does NOT time-evict s-long below cap
+    assert core.wants_priority("s-other", api_call_count=1, now=91000.0, turn_id="tOther2") is True
     with closing(core._db()) as conn:
-        remaining = {row[0] for row in conn.execute("SELECT session_id FROM turn_window").fetchall()}
-    assert "s-long" not in remaining
+        rows_25h = dict(conn.execute("SELECT session_id, turn_id FROM turn_window").fetchall())
+    assert rows_25h["s-long"] == "tA"
+    assert rows_25h["s-other"] == "tOther2"
 
-    # Even after s-long's row was pruned, a mid-turn call (api_call_count=3) still does not reopen
-    assert core.wants_priority("s-long", api_call_count=3, now=later + 1.0, turn_id="tA") is False
+    # Both call 3 (t=91001) and call 1 retry (t=91002) for turn_id="tA" still return False
+    assert core.wants_priority("s-long", api_call_count=3, now=91001.0, turn_id="tA") is False
+    assert core.wants_priority("s-long", api_call_count=1, now=91002.0, turn_id="tA") is False
+
+    # A new turn_id on s-long opens a fresh priority window as expected
+    assert core.wants_priority("s-long", api_call_count=1, now=91003.0, turn_id="tB") is True
 
 
-def test_turn_window_prunes_ancient_turn_id_rows_in_bounded_batches(plugin):
+def test_turn_window_evicts_excess_expired_turn_id_rows_above_cap_in_bounded_batches(plugin, monkeypatch):
     core = plugin.core
+    monkeypatch.setattr(core, "_MAX_TURN_WINDOW_ROWS", 5)
+
     batch = core._TURN_WINDOW_PRUNE_BATCH
     extra = 40
-    total_ancient = batch + extra
+    total_old = batch + extra
     now = 200_000.0
-    ancient_base = now - core._TURN_ID_RETENTION_SECONDS - 5000.0
-    recent_turn_ts = now - core._TURN_WINDOW_PRUNE_AGE - 500.0  # > 600s old, < 24h old
+    old_base = 1000.0
+    recent_expired_ts = now - core.AUTO_WINDOW_SECONDS - 10.0
 
     with closing(core._db()) as conn, conn:
         conn.executemany(
             "INSERT INTO turn_window(session_id, opened_at, turn_id) VALUES (?, ?, ?)",
             [
-                *[(f"old-turn-{i:04d}", ancient_base + i * 0.01, f"t-{i}") for i in range(total_ancient)],
-                ("recent-turn", recent_turn_ts, "t-recent"),
+                *[(f"old-turn-{i:04d}", old_base + i * 0.01, f"t-{i}") for i in range(total_old)],
+                ("recent-expired", recent_expired_ts, "t-recent-expired"),
+                ("active-1", now - 20.0, "t-active-1"),
+                ("active-2", now - 10.0, "t-active-2"),
             ],
         )
 
-    core.set_fast("trig-a", "auto")
-    core.set_fast("trig-b", "auto")
+    for sid in ("trig-a", "trig-b", "trig-c", "trig-d", "old-turn-0000"):
+        core.set_fast(sid, "auto")
 
+    # First write: excess > batch, so exactly `batch` oldest expired turn_id rows are evicted
     assert core.wants_priority("trig-a", api_call_count=1, now=now, turn_id="t-trig-a") is True
     with closing(core._db()) as conn:
         remaining = {row[0] for row in conn.execute("SELECT session_id FROM turn_window").fetchall()}
-    assert len(remaining) == extra + 2  # 40 remaining ancient + recent-turn + trig-a
-    assert {"recent-turn", "trig-a"} <= remaining
+    assert len(remaining) == extra + 4  # 40 remaining old + recent-expired + 2 active + trig-a
+    assert {"recent-expired", "active-1", "active-2", "trig-a"} <= remaining
     assert "old-turn-0000" not in remaining
     assert f"old-turn-{batch - 1:04d}" not in remaining
     assert f"old-turn-{batch:04d}" in remaining
 
+    # Evicted row still guards mid-turn calls (api_call_count != 1)
+    assert core.wants_priority("old-turn-0000", api_call_count=3, now=now + 0.5, turn_id="t-0") is False
+
+    # Second write: excess is 40 (<= batch), draining old-turn-* down to exactly _MAX_TURN_WINDOW_ROWS (5)
+    # while preserving active windows AND the most-recent expired turn_id row up to the cap.
     assert core.wants_priority("trig-b", api_call_count=1, now=now + 1.0, turn_id="t-trig-b") is True
     with closing(core._db()) as conn:
         remaining_after = {row[0] for row in conn.execute("SELECT session_id FROM turn_window").fetchall()}
-    assert remaining_after == {"recent-turn", "trig-a", "trig-b"}
+    assert remaining_after == {"recent-expired", "active-1", "active-2", "trig-a", "trig-b"}
+
+    # Third write: recent-expired is now excess (6 > 5) and expired, so it is evicted leaving 5 active rows
+    assert core.wants_priority("trig-c", api_call_count=1, now=now + 2.0, turn_id="t-trig-c") is True
+    with closing(core._db()) as conn:
+        remaining_active_cap = {row[0] for row in conn.execute("SELECT session_id FROM turn_window").fetchall()}
+    assert remaining_active_cap == {"active-1", "active-2", "trig-a", "trig-b", "trig-c"}
+
+    # Fourth write: all 6 rows are active, so none are evicted even above _MAX_TURN_WINDOW_ROWS
+    assert core.wants_priority("trig-d", api_call_count=1, now=now + 3.0, turn_id="t-trig-d") is True
+    with closing(core._db()) as conn:
+        remaining_all_active = {row[0] for row in conn.execute("SELECT session_id FROM turn_window").fetchall()}
+    assert remaining_all_active == {"active-1", "active-2", "trig-a", "trig-b", "trig-c", "trig-d"}
+
+
+def test_turn_window_prunes_anonymous_before_named_within_combined_batch_budget(plugin, monkeypatch):
+    core = plugin.core
+    monkeypatch.setattr(core, "_MAX_TURN_WINDOW_ROWS", 5)
+
+    batch = core._TURN_WINDOW_PRUNE_BATCH
+    now = 200_000.0
+    anon_old_count = batch - 10
+    named_old_count = 20
+
+    with closing(core._db()) as conn, conn:
+        conn.executemany(
+            "INSERT INTO turn_window(session_id, opened_at, turn_id) VALUES (?, ?, ?)",
+            [
+                *[(f"anon-{i:04d}", 100.0 + i * 0.01, "") for i in range(anon_old_count)],
+                *[(f"named-{i:04d}", 200.0 + i * 0.01, f"t-{i}") for i in range(named_old_count)],
+            ],
+        )
+
+    core.set_fast("trig-mix", "auto")
+    assert core.wants_priority("trig-mix", api_call_count=1, now=now, turn_id="t-mix") is True
+
+    with closing(core._db()) as conn:
+        remaining = {row[0] for row in conn.execute("SELECT session_id FROM turn_window").fetchall()}
+    # Total deleted in one write is bounded by batch: all (batch - 10) anon rows + 10 oldest named rows
+    assert all(f"anon-{i:04d}" not in remaining for i in range(anon_old_count))
+    assert all(f"named-{i:04d}" not in remaining for i in range(10))
+    assert all(f"named-{i:04d}" in remaining for i in range(10, named_old_count))
+    assert "trig-mix" in remaining
+    assert len(remaining) == (named_old_count - 10) + 1
 
 
 def test_tier_summary_tied_timestamp_prefers_priority_over_none_for_session_and_global(plugin):

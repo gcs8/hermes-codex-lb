@@ -43,8 +43,8 @@ MAX_CREDIT_ID_LENGTH = 256
 _SETTINGS_CACHE_MAX = 32
 _DB_INIT_CACHE_MAX = 32
 _TURN_WINDOW_PRUNE_AGE = AUTO_WINDOW_SECONDS * 10
-_TURN_ID_RETENTION_SECONDS = 24 * 3600
 _TURN_WINDOW_PRUNE_BATCH = 256
+_MAX_TURN_WINDOW_ROWS = 10_000
 _ENV_REF_RE = re.compile(r"\$\{([^}]+)\}")
 _NON_ENV_SOURCE_RE = re.compile(r"^[a-z][a-z0-9_-]*:")
 _redeem_lock = threading.Lock()
@@ -497,6 +497,49 @@ def _is_first_call(api_call_count: Any) -> bool:
     return isinstance(api_call_count, int) and not isinstance(api_call_count, bool) and api_call_count == 1
 
 
+def _prune_turn_windows(conn: Any, now: float, keep_session_id: str | None = None) -> None:
+    """Bound ``turn_window`` growth without time-evicting ``turn_id`` rows below cap.
+
+    - Rule A: prune expired anonymous rows (``turn_id = ''``) older than
+      ``_TURN_WINDOW_PRUNE_AGE`` in bounded ``_TURN_WINDOW_PRUNE_BATCH`` batches.
+    - Rule B: only when total rows exceed ``_MAX_TURN_WINDOW_ROWS``, evict the
+      oldest expired ``turn_id != ''`` rows (``opened_at < now - AUTO_WINDOW_SECONDS``)
+      up to ``min(excess, remaining_batch)``, excluding ``keep_session_id``.
+    """
+    batch = max(0, int(_TURN_WINDOW_PRUNE_BATCH))
+    if batch == 0:
+        return
+
+    cur = conn.execute(
+        "DELETE FROM turn_window WHERE session_id IN ("
+        "SELECT session_id FROM turn_window "
+        "WHERE turn_id = '' AND opened_at < ? AND (? IS NULL OR session_id != ?) "
+        "ORDER BY opened_at LIMIT ?)",
+        (now - _TURN_WINDOW_PRUNE_AGE, keep_session_id, keep_session_id, batch),
+    )
+
+    remaining_batch = batch - max(0, cur.rowcount)
+    if remaining_batch <= 0:
+        return
+
+    max_rows = max(0, int(_MAX_TURN_WINDOW_ROWS))
+    excess_row = conn.execute(
+        "SELECT COUNT(*) FROM (SELECT 1 FROM turn_window LIMIT ? OFFSET ?)",
+        (remaining_batch, max_rows),
+    ).fetchone()
+    to_evict = int(excess_row[0]) if excess_row else 0
+    if to_evict <= 0:
+        return
+
+    conn.execute(
+        "DELETE FROM turn_window WHERE session_id IN ("
+        "SELECT session_id FROM turn_window "
+        "WHERE turn_id != '' AND opened_at < ? AND (? IS NULL OR session_id != ?) "
+        "ORDER BY opened_at LIMIT ?)",
+        (now - AUTO_WINDOW_SECONDS, keep_session_id, keep_session_id, to_evict),
+    )
+
+
 def _auto_window_open(
     session_id: str,
     api_call_count: Any,
@@ -540,16 +583,7 @@ def _auto_window_open(
                 "ON CONFLICT(session_id) DO UPDATE SET opened_at = excluded.opened_at, turn_id = excluded.turn_id",
                 (session_id, now, turn),
             )
-            anon_cutoff = now - _TURN_WINDOW_PRUNE_AGE
-            turn_cutoff = now - _TURN_ID_RETENTION_SECONDS
-            conn.execute(
-                "DELETE FROM turn_window WHERE session_id IN ("
-                "SELECT session_id FROM turn_window "
-                "WHERE opened_at < ? "
-                "AND ((turn_id = '' AND opened_at < ?) OR (turn_id != '' AND opened_at < ?)) "
-                "ORDER BY opened_at LIMIT ?)",
-                (max(anon_cutoff, turn_cutoff), anon_cutoff, turn_cutoff, _TURN_WINDOW_PRUNE_BATCH),
-            )
+            _prune_turn_windows(conn, now, keep_session_id=session_id)
             return True
     finally:
         if owned:
