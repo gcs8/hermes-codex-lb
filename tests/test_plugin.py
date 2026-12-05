@@ -5,14 +5,19 @@ HERMES_SRC=/path/to/hermes-agent tests/run.sh [pytest args]
 
 from __future__ import annotations
 
+import http.client
 import importlib.util
+import io
 import json
 import os
 import sys
 import threading
 import types
+import urllib.error
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
@@ -254,3 +259,127 @@ def test_missing_configuration_is_a_clear_error(plugin):
     plugin.cfg["base_urls"] = []
     with pytest.raises(plugin.core.CodexLbError, match="base URL"):
         plugin.core.usage()
+
+
+@pytest.mark.parametrize(("configured", "canonical"), [
+    ("HTTPS://LB.Example/TeamA/v1///", "https://lb.example/TeamA/v1"),
+    ("https://lb.test:443/v1", "https://lb.test/v1"),
+    ("http://lb.test:80/v1", "http://lb.test/v1"),
+    ("http://[0:0:0:0:0:0:0:1]:2455/v1", "http://[::1]:2455/v1"),
+])
+def test_base_url_matches_equivalent_authority(plugin, configured, canonical):
+    assert plugin.core.base_urls({"base_urls": configured}) == [canonical]
+    assert plugin.core.is_codex_lb_url(configured, {"base_urls": [canonical]})
+
+
+def test_base_url_matches_exact_path_case(plugin):
+    cfg = {"base_urls": "https://LB.Example/TeamA/v1"}
+    assert plugin.core.is_codex_lb_url("https://lb.example/TeamA/v1", cfg)
+    assert not plugin.core.is_codex_lb_url("https://lb.example/teama/v1", cfg)
+
+
+@pytest.mark.parametrize("url", [
+    "file:///v1", "ftp://lb.test/v1", "data:,example", "https:///v1",
+    "https://name@lb.test/v1", "http://lb.test/v1?", "http://lb.test/v1#",
+    "http://lb.test/v1?q=1", "http://lb.test/v1#here", "http://lb.test:/v1",
+    "http://lb.test:abc/v1", "http://lb.test:65536/v1", "http://[::1/v1",
+    "http://[::1]extra/v1", "http://bad host.test/v1", "http://lb..test/v1",
+    "http://lb.\ntest/v1", None,
+])
+def test_only_valid_http_bases_are_selected(plugin, url):
+    plugin.cfg["base_urls"] = [url]
+    assert plugin.core.base_urls() == []
+    assert not plugin.core.is_codex_lb_url(url, plugin.cfg)
+    with pytest.raises(plugin.core.CodexLbError, match="base URL"):
+        plugin.core.usage()
+    plugin.cfg["base_urls"].append(BASE)
+    assert plugin.core.base_urls() == [BASE]
+
+
+def test_requests_finish_at_the_configured_path(plugin):
+    calls = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            calls.append((self.command, self.path, self.headers.get("Authorization")))
+            self.send_response(status if self.path == "/TeamA/v1/usage" else 204)
+            self.send_header("Location", "/next")
+            self.end_headers()
+
+        do_POST = do_GET
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        plugin.cfg["base_urls"] = [f"http://127.0.0.1:{server.server_port}/TeamA/v1"]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            for status in (300, 301, 302, 303, 307, 308):
+                for method in ("GET", "POST"):
+                    calls.clear()
+                    body = {} if method == "POST" else None
+                    with pytest.raises(plugin.core.CodexLbError) as err:
+                        plugin.core._request(method, "/usage", body)
+                    assert err.value.status == status
+                    assert calls == [(method, "/TeamA/v1/usage", "Bearer test-key")]
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+@pytest.mark.parametrize("size", [7, 8, 9])
+def test_response_size_boundary(plugin, monkeypatch, size):
+    stream = io.BytesIO(b"1".ljust(size))
+    read = Mock(wraps=stream.read)
+    monkeypatch.setattr(stream, "read", read)
+    monkeypatch.setattr(plugin.core, "_MAX_BODY", 8)
+    monkeypatch.setattr(urllib.request.OpenerDirector, "open", Mock(return_value=stream))
+    if size <= 8:
+        assert plugin.core._request("GET", "/usage") == 1
+    else:
+        with pytest.raises(plugin.core.CodexLbError, match="^codex-lb response too large$"):
+            plugin.core._request("GET", "/usage")
+    read.assert_called_once_with(9)
+    assert stream.closed
+
+
+def test_transport_opens_only_http_and_https(plugin):
+    assert set(plugin.core._HTTP_OPENER.handle_open) == {"http", "https"}
+
+
+@pytest.mark.parametrize("status", [301, 302, 303, 307, 308])
+def test_redirect_response_closes_at_headers(plugin, status):
+    response = Mock()
+    response.code = status
+    response.info.return_value = {"Location": "/next"}
+    handler = plugin.core._HTTP_OPENER.process_response["http"][0]
+    with pytest.raises(plugin.core.CodexLbError) as err:
+        handler.http_response(urllib.request.Request(BASE), response)
+    assert err.value.status == status
+    response.close.assert_called_once_with()
+    response.read.assert_not_called()
+
+
+@pytest.mark.parametrize("error", [http.client.IncompleteRead(b""), http.client.BadStatusLine("status")])
+def test_protocol_errors_use_client_error(plugin, monkeypatch, error):
+    monkeypatch.setattr(urllib.request.OpenerDirector, "open", Mock(side_effect=error))
+    with pytest.raises(plugin.core.CodexLbError, match=type(error).__name__):
+        plugin.core.usage()
+
+
+def test_request_construction_uses_client_error(plugin, monkeypatch):
+    monkeypatch.setattr(urllib.request, "Request", Mock(side_effect=ValueError))
+    with pytest.raises(plugin.core.CodexLbError, match="ValueError"):
+        plugin.core.usage()
+
+
+def test_http_error_closes_response(plugin, monkeypatch):
+    stream = io.BytesIO()
+    error = urllib.error.HTTPError(BASE, 403, "Forbidden", {}, stream)
+    monkeypatch.setattr(urllib.request.OpenerDirector, "open", Mock(side_effect=error))
+    with pytest.raises(plugin.core.CodexLbError) as err:
+        plugin.core.usage()
+    assert err.value.status == 403
+    assert stream.closed
