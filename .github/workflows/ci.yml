@@ -28,4 +28,4 @@ jobs:
       - name: Check desktop module syntax
         run: node --input-type=module --check < desktop/plugin.js
       - name: Validate plugin manifests and run standalone tests
-        run: ./tests/run.sh -v
+        run: ./tests/run.sh
