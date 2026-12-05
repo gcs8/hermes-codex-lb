@@ -91,4 +91,4 @@ done
 # The tests load ../../desktop/plugin.js relative to their staged location.
 tar -C "$HERE" --exclude=__pycache__ -cf - tests/desktop | tar -C "$WORK/plugin" -xf -
 env -i PATH="$PATH" HOME="$WORK/home" TMPDIR="$WORK/tmp" \
-  node --experimental-vm-modules --test "$WORK/plugin/tests/desktop/test_plugin.mjs"
+  node --experimental-vm-modules --test "$WORK/plugin/tests/desktop"/test_*.mjs
