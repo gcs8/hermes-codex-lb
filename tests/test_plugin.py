@@ -5,19 +5,22 @@ HERMES_SRC=/path/to/hermes-agent tests/run.sh [pytest args]
 
 from __future__ import annotations
 
+import base64
+import copy
 import http.client
 import importlib.util
 import io
 import json
 import os
 import shutil
+import socket
 import sqlite3
+import ssl
 import subprocess
 import sys
 import threading
+import time
 import types
-import urllib.error
-import urllib.request
 from contextlib import closing
 from contextvars import Context
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -51,6 +54,7 @@ def plugin(tmp_path, monkeypatch):
     monkeypatch.setattr(core, "settings", lambda: dict(cfg))
     monkeypatch.setattr(core, "api_key", lambda: "test-key")
     yield types.SimpleNamespace(mod=mod, core=core, cfg=cfg)
+    core.clear_caches()
     for name in [k for k in sys.modules if k == "codexlb_under_test" or k.startswith("codexlb_under_test.")]:
         sys.modules.pop(name, None)
 
@@ -495,9 +499,18 @@ def test_requests_finish_at_the_configured_path(plugin):
 def test_response_size_boundary(plugin, monkeypatch, size):
     stream = io.BytesIO(b"1".ljust(size))
     read = Mock(wraps=stream.read)
-    monkeypatch.setattr(stream, "read", read)
+    resp = types.SimpleNamespace(
+        status=200,
+        chunked=True,
+        length=None,
+        will_close=True,
+        read=read,
+        isclosed=lambda: stream.closed,
+        close=stream.close,
+    )
     monkeypatch.setattr(plugin.core, "_MAX_BODY", 8)
-    monkeypatch.setattr(urllib.request.OpenerDirector, "open", Mock(return_value=stream))
+    monkeypatch.setattr(http.client.HTTPConnection, "request", Mock())
+    monkeypatch.setattr(http.client.HTTPConnection, "getresponse", Mock(return_value=resp))
     if size <= 8:
         assert plugin.core._request("GET", "/usage") == 1
     else:
@@ -505,46 +518,71 @@ def test_response_size_boundary(plugin, monkeypatch, size):
             plugin.core._request("GET", "/usage")
     read.assert_called_once_with(9)
     assert stream.closed
+    assert not plugin.core._http_pool
 
 
-def test_transport_opens_only_http_and_https(plugin):
-    assert set(plugin.core._HTTP_OPENER.handle_open) == {"http", "https"}
+def test_transport_opens_only_http_and_https(plugin, monkeypatch):
+    assert plugin.core._parse_target("http://lb.test:2455/v1", "/usage") == ("http", "lb.test", 2455, "/v1/usage")
+    assert plugin.core._parse_target("https://lb.test/v1", "/usage") == ("https", "lb.test", 443, "/v1/usage")
+    for bad_url in ("file:///v1", "ftp://lb.test/v1", "data:,example", "gopher://lb.test/v1", "lb.test/v1"):
+        with pytest.raises(plugin.core.CodexLbError, match="Unsupported codex-lb URL scheme"):
+            plugin.core._request("GET", "/usage", base_url=bad_url, key="test-key")
+    monkeypatch.delenv("no_proxy", raising=False)
+    monkeypatch.delenv("NO_PROXY", raising=False)
+    for bad_proxy in ("socks5://127.0.0.1:1080", "ftp://127.0.0.1:21", "file:///tmp/proxy"):
+        monkeypatch.setenv("http_proxy", bad_proxy)
+        with pytest.raises(plugin.core.CodexLbError, match="Unsupported proxy URL scheme"):
+            plugin.core._resolve_proxy("http", "lb.test", 80)
 
 
 @pytest.mark.parametrize("status", [301, 302, 303, 307, 308])
-def test_redirect_response_closes_at_headers(plugin, status):
+def test_redirect_response_closes_at_headers(plugin, monkeypatch, status):
     response = Mock()
-    response.code = status
-    response.info.return_value = {"Location": "/next"}
-    handler = plugin.core._HTTP_OPENER.process_response["http"][0]
+    response.status = status
+    response.will_close = False
+    response.chunked = False
+    response.length = 100
+    monkeypatch.setattr(http.client.HTTPConnection, "request", Mock())
+    monkeypatch.setattr(http.client.HTTPConnection, "getresponse", Mock(return_value=response))
     with pytest.raises(plugin.core.CodexLbError) as err:
-        handler.http_response(urllib.request.Request(BASE), response)  # noqa: S310 - fixed HTTP fixture
+        plugin.core._request("GET", "/usage")
     assert err.value.status == status
+    assert err.value.source == "upstream"
     response.close.assert_called_once_with()
     response.read.assert_not_called()
+    assert not plugin.core._http_pool
 
 
 @pytest.mark.parametrize("error", [http.client.IncompleteRead(b""), http.client.BadStatusLine("status")])
 def test_protocol_errors_use_client_error(plugin, monkeypatch, error):
-    monkeypatch.setattr(urllib.request.OpenerDirector, "open", Mock(side_effect=error))
+    monkeypatch.setattr(http.client.HTTPConnection, "request", Mock())
+    monkeypatch.setattr(http.client.HTTPConnection, "getresponse", Mock(side_effect=error))
     with pytest.raises(plugin.core.CodexLbError, match=type(error).__name__):
         plugin.core.usage()
 
 
 def test_request_construction_uses_client_error(plugin, monkeypatch):
-    monkeypatch.setattr(urllib.request, "Request", Mock(side_effect=ValueError))
+    monkeypatch.setattr(http.client.HTTPConnection, "request", Mock(side_effect=ValueError))
     with pytest.raises(plugin.core.CodexLbError, match="ValueError"):
         plugin.core.usage()
 
 
 def test_http_error_closes_response(plugin, monkeypatch):
     stream = io.BytesIO()
-    error = urllib.error.HTTPError(BASE, 403, "Forbidden", {}, stream)
-    monkeypatch.setattr(urllib.request.OpenerDirector, "open", Mock(side_effect=error))
+    response = Mock()
+    response.status = 403
+    response.will_close = False
+    response.chunked = False
+    response.length = 0
+    response.close.side_effect = stream.close
+    monkeypatch.setattr(http.client.HTTPConnection, "request", Mock())
+    monkeypatch.setattr(http.client.HTTPConnection, "getresponse", Mock(return_value=response))
     with pytest.raises(plugin.core.CodexLbError) as err:
         plugin.core.usage()
     assert err.value.status == 403
     assert stream.closed
+    response.read.assert_not_called()
+    assert not plugin.core._http_pool
 
 
 def test_empty_session_has_its_own_summary(plugin, monkeypatch):
@@ -1273,12 +1311,12 @@ def test_client_errors_missing_key_http_url_and_bad_shapes(lb, monkeypatch):
     with pytest.raises(lb.core.CodexLbError, match="unexpected /v1/reset-credit"):
         lb.core.reset_credits()
 
-    # Network URLError
-    def fail_open(*_a, **_k):
-        raise urllib.error.URLError("connection refused")
+    # Network error
+    def fail_request(*_a, **_k):
+        raise ConnectionRefusedError("connection refused")
 
-    monkeypatch.setattr(urllib.request.OpenerDirector, "open", fail_open)
-    with pytest.raises(lb.core.CodexLbError, match="unreachable: URLError"):
+    monkeypatch.setattr(http.client.HTTPConnection, "request", fail_request)
+    with pytest.raises(lb.core.CodexLbError, match="unreachable: ConnectionRefusedError"):
         lb.core.usage()
 
 
@@ -2562,3 +2600,1082 @@ def test_tier_summary_tied_timestamp_prefers_priority_over_none_for_session_and_
     assert core.tier_summary()["last"] == {"requested": "priority", "served": "priority", "at": 200.0}
     assert core.tier_summary("s1")["last"] == {"requested": "none", "served": "default", "at": 200.0}
     assert core.tier_summary("s2")["last"] == {"requested": "priority", "served": "priority", "at": 200.0}
+
+
+# ── poll coalescing, cache isolation & HTTP keep-alive ───────────────────────────
+
+
+class _KeepAliveServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+
+    def __init__(self, server_address, handler_cls):
+        self.tcp_connections = 0
+        self._conn_lock = threading.Lock()
+        super().__init__(server_address, handler_cls)
+
+    def get_request(self):
+        sock, addr = super().get_request()
+        with self._conn_lock:
+            self.tcp_connections += 1
+        return sock, addr
+
+
+def _serve_keepalive(state):
+    class H(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+        disable_nagle_algorithm = True
+
+        def log_message(self, *a):
+            pass
+
+        def _send(self, code, payload, extra_headers=None):
+            body = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "keep-alive")
+            for k, v in (extra_headers or {}).items():
+                self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            auth = self.headers.get("Authorization")
+            with state["lock"]:
+                state["calls"].append(("GET", self.path, auth))
+                drop = state.get("drop_next_get", False)
+                if drop:
+                    state["drop_next_get"] = False
+                fail_once = state.get("fail_next_get_status")
+                if fail_once is not None:
+                    state["fail_next_get_status"] = None
+                redirect = state.get("redirect_get", False)
+                oversize = state.get("oversize_get", False)
+                enter_ev = state.get("on_get_enter")
+                release_ev = state.get("on_get_release")
+                usage_count = state.get("usage_count_by_auth", {}).get(auth, 3)
+            if drop:
+                self.close_connection = True
+                return
+            if enter_ev is not None:
+                enter_ev.set()
+            if release_ev is not None:
+                release_ev.wait(timeout=5.0)
+            if redirect:
+                return self._send(302, {"redirect": True}, {"Location": "/v1/other"})
+            if fail_once is not None:
+                return self._send(fail_once, {"error": "upstream error"})
+            if oversize:
+                return self._send(200, b'{"pad":"' + (b"x" * 256) + b'"}')
+            if self.path == "/v1/usage":
+                return self._send(
+                    200,
+                    {
+                        "request_count": usage_count,
+                        "total_tokens": 100,
+                        "cached_input_tokens": 80,
+                        "total_cost_usd": 1.5,
+                        "limits": [{"limit_type": "credits", "limit_window": "5h", "remaining_value": 10}],
+                        "upstream_limits": [{"limit_type": "credits", "limit_window": "5h", "remaining_value": 10}],
+                        "account_pool_usage": {"primary": 72.0, "secondary": 40.5},
+                    },
+                )
+            if self.path == "/v1/reset-credit":
+                return self._send(200, list(state["credits"]))
+            return self._send(404, {})
+
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))) or b"{}")
+            with state["lock"]:
+                state["calls"].append(("POST", self.path, body))
+                drop = state.get("drop_next_post", False)
+                if drop:
+                    state["drop_next_post"] = False
+            if drop:
+                self.close_connection = True
+                return
+            return self._send(200, {"code": "ok", "windows_reset": 1, "redeemed_at": None})
+
+    srv = _KeepAliveServer(("127.0.0.1", 0), H)
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    return srv, thread
+
+
+def _stop_server(srv, thread) -> None:
+    srv.shutdown()
+    srv.server_close()
+    thread.join(timeout=5)
+
+
+def _make_keepalive_state():
+    return {
+        "lock": threading.Lock(),
+        "calls": [],
+        "credits": [
+            {
+                "account_id": "acc1",
+                "email": "someone@example.com",
+                "redeem_id": "r1",
+                "expiredAt": "2026-10-20T00:00:00Z",
+            }
+        ],
+    }
+
+
+def _wait_for_inflight_waiters(core, expected: int, timeout: float = 5.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        with core._cache_lock:
+            if any(flight.waiters >= expected for flight in core._in_flight.values()):
+                return
+        time.sleep(0.001)
+    raise AssertionError(f"timed out waiting for {expected} in-flight waiters")
+
+
+def test_usage_coalesces_concurrent_requests_and_returns_copies(plugin):
+    state = _make_keepalive_state()
+    entered = threading.Event()
+    release = threading.Event()
+    state["on_get_enter"] = entered
+    state["on_get_release"] = release
+    srv, thread = _serve_keepalive(state)
+    try:
+        plugin.cfg["base_urls"] = [f"http://127.0.0.1:{srv.server_address[1]}/v1"]
+        results = []
+        errors = []
+        barrier = threading.Barrier(8)
+
+        def worker():
+            try:
+                barrier.wait()
+                results.append(plugin.core.usage())
+            except BaseException as exc:  # pragma: no cover
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker) for _ in range(8)]
+        for t in threads:
+            t.start()
+        assert entered.wait(timeout=5.0)
+        _wait_for_inflight_waiters(plugin.core, 7)
+        release.set()
+        for t in threads:
+            t.join(timeout=5.0)
+
+        assert not errors
+        assert len(results) == 8
+        assert len(state["calls"]) == 1
+        assert srv.tcp_connections == 1
+        assert all(r["requests"] == 3 for r in results)
+
+        # Mutating one caller's returned dict/list must not poison cached data.
+        results[0]["pool_remaining_percent"]["primary"] = -1.0
+        results[0]["limits"].append({"limit_type": "mutated"})
+        fresh = plugin.core.usage()
+        assert fresh["pool_remaining_percent"]["primary"] == 72.0
+        assert len(fresh["limits"]) == 1
+        assert len(state["calls"]) == 1
+    finally:
+        plugin.core.clear_caches()
+        _stop_server(srv, thread)
+
+
+def test_read_cache_ttl_expiry_and_isolation_by_key_and_url(plugin, monkeypatch):
+    state1 = _make_keepalive_state()
+    state1["usage_count_by_auth"] = {"Bearer key-alpha": 10, "Bearer key-beta": 20}
+    state2 = _make_keepalive_state()
+    state2["usage_count_by_auth"] = {"Bearer key-beta": 99}
+    srv1, thread1 = _serve_keepalive(state1)
+    srv2, thread2 = _serve_keepalive(state2)
+    try:
+        url1 = f"http://127.0.0.1:{srv1.server_address[1]}/v1"
+        url2 = f"http://127.0.0.1:{srv2.server_address[1]}/v1"
+        current_key = {"v": "key-alpha"}
+        clock = {"t": 100.0}
+        monkeypatch.setattr(plugin.core, "api_key", lambda: current_key["v"])
+        monkeypatch.setattr(plugin.core.time, "monotonic", lambda: clock["t"])
+
+        plugin.cfg["base_urls"] = [url1]
+        assert plugin.core.usage()["requests"] == 10
+        assert plugin.core.usage()["requests"] == 10
+        assert len(state1["calls"]) == 1
+
+        # Switching API key isolates cache completely.
+        current_key["v"] = "key-beta"
+        assert plugin.core.usage()["requests"] == 20
+        assert len(state1["calls"]) == 2
+
+        # Switching base URL isolates cache completely.
+        plugin.cfg["base_urls"] = [url2]
+        assert plugin.core.usage()["requests"] == 99
+        assert len(state2["calls"]) == 1
+
+        # Returning to key-alpha on url1 still hits key-alpha's isolated entry.
+        plugin.cfg["base_urls"] = [url1]
+        current_key["v"] = "key-alpha"
+        assert plugin.core.usage()["requests"] == 10
+        assert len(state1["calls"]) == 2
+
+        # Advancing past TTL triggers a fresh upstream fetch.
+        clock["t"] += plugin.core._READ_CACHE_TTL + 1.0
+        assert plugin.core.usage()["requests"] == 10
+        assert len(state1["calls"]) == 3
+    finally:
+        plugin.core.clear_caches()
+        _stop_server(srv1, thread1)
+        _stop_server(srv2, thread2)
+
+
+def test_redeem_bypasses_cache_for_precheck_and_invalidates_reads(plugin):
+    state = _make_keepalive_state()
+    srv, thread = _serve_keepalive(state)
+    try:
+        plugin.cfg["base_urls"] = [f"http://127.0.0.1:{srv.server_address[1]}/v1"]
+        plugin.cfg["mode"] = "read_write"
+
+        # Warm both usage and reset_credits caches.
+        assert plugin.core.usage()["requests"] == 3
+        assert len(plugin.core.reset_credits()) == 1
+        assert len(state["calls"]) == 2
+
+        # Credit disappears upstream while still cached locally: redeem MUST bypass cache and see 404.
+        state["credits"] = []
+        with pytest.raises(plugin.core.CodexLbError) as err:
+            plugin.core.redeem("acc1", "r1")
+        assert err.value.status == 404
+        assert [c[:2] for c in state["calls"]] == [
+            ("GET", "/v1/usage"),
+            ("GET", "/v1/reset-credit"),
+            ("GET", "/v1/reset-credit"),
+        ]
+
+        # Restore credit, warm caches again, then redeem: post-redeem reads MUST hit upstream.
+        state["credits"] = [
+            {
+                "account_id": "acc1",
+                "email": "someone@example.com",
+                "redeem_id": "r1",
+                "expiredAt": "2026-10-20T00:00:00Z",
+            }
+        ]
+        plugin.core.usage()
+        plugin.core.reset_credits()
+        calls_before_redeem = len(state["calls"])
+        out = plugin.core.redeem("acc1", "r1")
+        assert out["account"] == "so…@example.com"
+        # Pre-check GET + POST happened inside redeem.
+        assert len(state["calls"]) == calls_before_redeem + 2
+
+        # Subsequent reads must not return stale pre-redeem cached values.
+        plugin.core.usage()
+        plugin.core.reset_credits()
+        assert len(state["calls"]) == calls_before_redeem + 4
+    finally:
+        plugin.core.clear_caches()
+        _stop_server(srv, thread)
+
+
+def test_upstream_errors_are_not_cached(plugin):
+    state = _make_keepalive_state()
+    entered = threading.Event()
+    release = threading.Event()
+    state["fail_next_get_status"] = 500
+    state["on_get_enter"] = entered
+    state["on_get_release"] = release
+    srv, thread = _serve_keepalive(state)
+    try:
+        plugin.cfg["base_urls"] = [f"http://127.0.0.1:{srv.server_address[1]}/v1"]
+        errs = []
+        barrier = threading.Barrier(4)
+
+        def worker():
+            barrier.wait()
+            try:
+                plugin.core.usage()
+            except plugin.core.CodexLbError as exc:
+                errs.append(exc)
+
+        threads = [threading.Thread(target=worker) for _ in range(4)]
+        for t in threads:
+            t.start()
+        assert entered.wait(timeout=5.0)
+        _wait_for_inflight_waiters(plugin.core, 3)
+        release.set()
+        for t in threads:
+            t.join(timeout=5.0)
+
+        assert len(errs) == 4
+        assert all(e.status == 500 for e in errs)
+        assert len(state["calls"]) == 1
+
+        # Immediate retry must hit upstream and succeed.
+        state["on_get_enter"] = None
+        state["on_get_release"] = None
+        assert plugin.core.usage()["requests"] == 3
+        assert len(state["calls"]) == 2
+    finally:
+        plugin.core.clear_caches()
+        _stop_server(srv, thread)
+
+
+def test_coalesced_waiters_preserve_timeout_error_type(plugin, monkeypatch):
+    entered = threading.Event()
+    release = threading.Event()
+
+    def slow_timeout(*_args, **_kwargs):
+        entered.set()
+        release.wait(timeout=5.0)
+        raise TimeoutError("timed out")
+
+    monkeypatch.setattr(http.client.HTTPConnection, "request", slow_timeout)
+    errs = []
+    barrier = threading.Barrier(3)
+
+    def worker():
+        barrier.wait()
+        try:
+            plugin.core.usage()
+        except plugin.core.CodexLbError as exc:
+            errs.append(exc)
+
+    threads = [threading.Thread(target=worker) for _ in range(3)]
+    for t in threads:
+        t.start()
+    assert entered.wait(timeout=5.0)
+    _wait_for_inflight_waiters(plugin.core, 2)
+    release.set()
+    for t in threads:
+        t.join(timeout=5.0)
+
+    assert len(errs) == 3
+    assert all(isinstance(exc, plugin.core.CodexLbTimeout) and exc.status == 504 for exc in errs)
+
+
+def test_inflight_read_invalidated_by_redeem_does_not_poison_cache(plugin):
+    state = _make_keepalive_state()
+    entered = threading.Event()
+    release = threading.Event()
+    state["usage_count_by_auth"] = {"Bearer test-key": 10}
+    state["on_get_enter"] = entered
+    state["on_get_release"] = release
+    srv, thread = _serve_keepalive(state)
+    try:
+        plugin.cfg["base_urls"] = [f"http://127.0.0.1:{srv.server_address[1]}/v1"]
+        plugin.cfg["mode"] = "read_write"
+
+        stale_out = []
+
+        def slow_usage():
+            stale_out.append(plugin.core.usage())
+
+        t = threading.Thread(target=slow_usage)
+        t.start()
+        assert entered.wait(timeout=5.0)
+
+        # While slow_usage is in-flight, allow redeem to run and complete with updated state.
+        state["on_get_enter"] = None
+        state["on_get_release"] = None
+        plugin.core.redeem("acc1", "r1")
+        state["usage_count_by_auth"] = {"Bearer test-key": 11}
+
+        # Now let the pre-redeem slow_usage return; its stale result must NOT be cached.
+        release.set()
+        t.join(timeout=5.0)
+        assert stale_out and stale_out[0]["requests"] == 10
+
+        # Next usage() call must fetch fresh post-redeem value (11), not stale 10.
+        assert plugin.core.usage()["requests"] == 11
+    finally:
+        plugin.core.clear_caches()
+        _stop_server(srv, thread)
+
+
+def test_keepalive_reuses_connection_reconnects_get_and_never_retries_post(plugin):
+    state = _make_keepalive_state()
+    srv, thread = _serve_keepalive(state)
+    try:
+        plugin.cfg["base_urls"] = [f"http://127.0.0.1:{srv.server_address[1]}/v1"]
+
+        # Sequential cold GETs reuse a single TCP keep-alive connection.
+        assert plugin.core.usage(bypass_cache=True)["requests"] == 3
+        assert len(plugin.core.reset_credits(bypass_cache=True)) == 1
+        assert plugin.core.usage(bypass_cache=True)["requests"] == 3
+        assert srv.tcp_connections == 1
+        assert len(state["calls"]) == 3
+
+        # Dropped keep-alive socket on GET reconnects cleanly once and succeeds.
+        state["drop_next_get"] = True
+        assert plugin.core.usage(bypass_cache=True)["requests"] == 3
+        assert srv.tcp_connections == 2
+        assert len(state["calls"]) == 5  # dropped attempt + clean retry
+
+        # Dropped keep-alive socket on POST MUST NOT auto-retry.
+        calls_before_post = len(state["calls"])
+        conns_before_post = srv.tcp_connections
+        state["drop_next_post"] = True
+        with pytest.raises(plugin.core.CodexLbError, match="unreachable"):
+            plugin.core._request("POST", "/reset-credit", {"account_id": "acc1", "redeem_id": "r1"})
+        assert len(state["calls"]) == calls_before_post + 1
+        assert srv.tcp_connections == conns_before_post
+    finally:
+        plugin.core.clear_caches()
+        _stop_server(srv, thread)
+
+
+def test_http_rejects_redirects_and_oversized_bodies(plugin, monkeypatch):
+    state = _make_keepalive_state()
+    srv, thread = _serve_keepalive(state)
+    try:
+        plugin.cfg["base_urls"] = [f"http://127.0.0.1:{srv.server_address[1]}/v1"]
+
+        state["redirect_get"] = True
+        with pytest.raises(plugin.core.CodexLbError) as err:
+            plugin.core.usage(bypass_cache=True)
+        assert err.value.status == 302
+        assert len(state["calls"]) == 1  # redirect was never followed
+
+        state["redirect_get"] = False
+        state["oversize_get"] = True
+        monkeypatch.setattr(plugin.core, "_MAX_BODY", 64)
+        with pytest.raises(plugin.core.CodexLbError, match="too large"):
+            plugin.core.usage(bypass_cache=True)
+    finally:
+        plugin.core.clear_caches()
+        _stop_server(srv, thread)
+
+
+def test_truncated_content_length_raises_and_does_not_pool_connection(plugin):
+    valid_payload = json.dumps(
+        {
+            "request_count": 7,
+            "total_tokens": 100,
+            "cached_input_tokens": 50,
+            "total_cost_usd": 1.0,
+            "limits": [],
+            "upstream_limits": [],
+            "account_pool_usage": {"primary": 80.0, "secondary": 60.0},
+        }
+    ).encode()
+    partial_valid_json = b'{"request_count":1,"account_pool_usage":{}}'
+    responses = [
+        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 50\r\nConnection: keep-alive\r\n\r\n",
+        (
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\n"
+            b"Connection: keep-alive\r\n\r\n" + partial_valid_json
+        ),
+        (
+            f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {len(valid_payload)}\r\n"
+            "Connection: keep-alive\r\n\r\n"
+        ).encode()
+        + valid_payload,
+    ]
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(8)
+    port = listener.getsockname()[1]
+
+    def serve():
+        for raw_resp in responses:
+            conn, _ = listener.accept()
+            with conn:
+                conn.settimeout(5.0)
+                buf = b""
+                while b"\r\n\r\n" not in buf:
+                    chunk = conn.recv(4096)
+                    if not chunk:
+                        break
+                    buf += chunk
+                conn.sendall(raw_resp)
+
+    server_thread = threading.Thread(target=serve, daemon=True)
+    server_thread.start()
+    try:
+        plugin.cfg["base_urls"] = [f"http://127.0.0.1:{port}/v1"]
+
+        # 0-byte body with Content-Length > 0 must raise IncompleteRead and never pool.
+        with pytest.raises(plugin.core.CodexLbError, match="IncompleteRead"):
+            plugin.core.usage(bypass_cache=True)
+        assert not plugin.core._http_pool
+
+        # Partial valid JSON shorter than declared Content-Length must raise IncompleteRead and never pool.
+        with pytest.raises(plugin.core.CodexLbError, match="IncompleteRead"):
+            plugin.core.usage(bypass_cache=True)
+        assert not plugin.core._http_pool
+
+        # Subsequent full response on a clean socket succeeds cleanly.
+        assert plugin.core.usage(bypass_cache=True)["requests"] == 7
+    finally:
+        plugin.core.clear_caches()
+        server_thread.join(timeout=5.0)
+        listener.close()
+
+
+def test_deepcopy_failure_in_leader_wakes_waiters_without_poisoning(plugin, monkeypatch):
+    state = _make_keepalive_state()
+    entered = threading.Event()
+    release = threading.Event()
+    state["on_get_enter"] = entered
+    state["on_get_release"] = release
+    srv, thread = _serve_keepalive(state)
+    real_deepcopy = copy.deepcopy
+    fail_once = {"armed": True}
+
+    def flaky_deepcopy(obj, memo=None):
+        if fail_once["armed"]:
+            fail_once["armed"] = False
+            raise RecursionError("simulated copy depth exceeded")
+        return real_deepcopy(obj, memo)
+
+    try:
+        plugin.cfg["base_urls"] = [f"http://127.0.0.1:{srv.server_address[1]}/v1"]
+        monkeypatch.setattr(plugin.core.copy, "deepcopy", flaky_deepcopy)
+        errs = []
+        barrier = threading.Barrier(4)
+
+        def worker():
+            barrier.wait()
+            try:
+                plugin.core.usage()
+            except BaseException as exc:
+                errs.append(exc)
+
+        threads = [threading.Thread(target=worker) for _ in range(4)]
+        for t in threads:
+            t.start()
+        assert entered.wait(timeout=5.0)
+        _wait_for_inflight_waiters(plugin.core, 3)
+        release.set()
+        for t in threads:
+            t.join(timeout=5.0)
+
+        assert all(not t.is_alive() for t in threads)
+        assert len(errs) == 4
+        assert all(isinstance(exc, RecursionError) for exc in errs)
+        assert not plugin.core._in_flight
+        assert not plugin.core._read_cache
+
+        # Next call fetches cleanly without stale in-flight or cache state.
+        state["on_get_enter"] = None
+        state["on_get_release"] = None
+        assert plugin.core.usage()["requests"] == 3
+        assert len(state["calls"]) == 2
+    finally:
+        plugin.core.clear_caches()
+        _stop_server(srv, thread)
+
+
+def test_http_proxy_routes_requests_and_respects_no_proxy(plugin, monkeypatch):
+    direct_state = _make_keepalive_state()
+    direct_state["usage_count_by_auth"] = {"Bearer test-key": 19}
+    direct_srv, direct_thread = _serve_keepalive(direct_state)
+
+    proxy_calls = []
+
+    class ProxyHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            proxy_calls.append(
+                (
+                    self.path,
+                    self.headers.get("Host"),
+                    self.headers.get("Authorization"),
+                    self.headers.get("Proxy-Authorization"),
+                )
+            )
+            body = json.dumps(
+                {
+                    "request_count": 42,
+                    "total_tokens": 200,
+                    "cached_input_tokens": 100,
+                    "total_cost_usd": 2.5,
+                    "limits": [],
+                    "upstream_limits": [],
+                    "account_pool_usage": {"primary": 88.0, "secondary": 77.0},
+                }
+            ).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "keep-alive")
+            self.end_headers()
+            self.wfile.write(body)
+
+    proxy_srv = _KeepAliveServer(("127.0.0.1", 0), ProxyHandler)
+    proxy_thread = threading.Thread(target=proxy_srv.serve_forever, daemon=True)
+    proxy_thread.start()
+    try:
+        target_port = direct_srv.server_address[1]
+        proxy_port = proxy_srv.server_address[1]
+        plugin.cfg["base_urls"] = [f"http://127.0.0.1:{target_port}/v1"]
+
+        monkeypatch.delenv("no_proxy", raising=False)
+        monkeypatch.delenv("NO_PROXY", raising=False)
+        monkeypatch.setenv("http_proxy", f"http://proxyuser:proxypass@127.0.0.1:{proxy_port}")
+
+        proxied = plugin.core.usage(bypass_cache=True)
+        assert proxied["requests"] == 42
+        assert len(direct_state["calls"]) == 0
+        expected_auth = "Basic " + base64.b64encode(b"proxyuser:proxypass").decode("ascii")
+        assert proxy_calls == [
+            (f"http://127.0.0.1:{target_port}/v1/usage", f"127.0.0.1:{target_port}", "Bearer test-key", expected_auth)
+        ]
+        proxied_keys = list(plugin.core._http_pool.keys())
+        assert len(proxied_keys) == 1
+        assert proxied_keys[0][:3] == ("http", "127.0.0.1", target_port)
+        assert proxied_keys[0][3] != ""
+        assert "proxypass" not in proxied_keys[0][3]
+
+        # Enabling no_proxy for 127.0.0.1 bypasses the proxy and uses a separate direct pool key.
+        monkeypatch.setenv("no_proxy", "127.0.0.1")
+        direct = plugin.core.usage(bypass_cache=True)
+        assert direct["requests"] == 19
+        assert len(proxy_calls) == 1
+        assert len(direct_state["calls"]) == 1
+        assert ("http", "127.0.0.1", target_port, "") in plugin.core._http_pool
+        assert len(plugin.core._http_pool) == 2
+    finally:
+        plugin.core.clear_caches()
+        _stop_server(proxy_srv, proxy_thread)
+        _stop_server(direct_srv, direct_thread)
+
+
+def test_https_proxy_configures_connect_tunnel_and_respects_no_proxy(plugin, monkeypatch):
+    monkeypatch.delenv("no_proxy", raising=False)
+    monkeypatch.delenv("NO_PROXY", raising=False)
+    monkeypatch.setenv("https_proxy", "http://proxyuser:proxypass@127.0.0.1:3128")
+
+    proxy = plugin.core._resolve_proxy("https", "lb.example", 443)
+    assert proxy is not None
+    conn = plugin.core._new_connection("https", "lb.example", 443, proxy=proxy)
+    try:
+        assert conn.host == "127.0.0.1"
+        assert conn.port == 3128
+        assert conn._tunnel_host == "lb.example"
+        assert conn._tunnel_port == 443
+        expected_auth = "Basic " + base64.b64encode(b"proxyuser:proxypass").decode("ascii")
+        assert conn._tunnel_headers.get("Proxy-Authorization") == expected_auth
+    finally:
+        conn.close()
+
+    monkeypatch.setenv("no_proxy", "lb.example")
+    assert plugin.core._resolve_proxy("https", "lb.example", 443) is None
+
+
+def test_http_upstream_via_https_proxy_uses_https_connection_and_distinct_pool_key(plugin, monkeypatch):
+    proxy_calls = []
+
+    class ProxyHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            proxy_calls.append(
+                (
+                    self.path,
+                    self.headers.get("Host"),
+                    self.headers.get("Authorization"),
+                    self.headers.get("Proxy-Authorization"),
+                )
+            )
+            body = json.dumps(
+                {
+                    "request_count": 77,
+                    "total_tokens": 300,
+                    "cached_input_tokens": 120,
+                    "total_cost_usd": 3.0,
+                    "limits": [],
+                    "upstream_limits": [],
+                    "account_pool_usage": {"primary": 91.0, "secondary": 84.0},
+                }
+            ).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "keep-alive")
+            self.end_headers()
+            self.wfile.write(body)
+
+    created_https = []
+    created_conns = []
+    orig_https_cls = plugin.core._HTTPSConnection
+
+    class RecordingHTTPSConnection(orig_https_cls):
+        def __init__(self, host, port=None, **kwargs):
+            created_https.append((host, port, kwargs.get("timeout"), kwargs.get("context")))
+            super().__init__(host, port, **kwargs)
+            created_conns.append(self)
+
+        def connect(self):
+            # Speak plain TCP to the loopback test server while verifying real HTTPSConnection
+            # instantiation, SSLContext configuration, absolute-form request framing, and pooling.
+            http.client.HTTPConnection.connect(self)
+
+    proxy_srv = _KeepAliveServer(("127.0.0.1", 0), ProxyHandler)
+    proxy_thread = threading.Thread(target=proxy_srv.serve_forever, daemon=True)
+    proxy_thread.start()
+    try:
+        proxy_port = proxy_srv.server_address[1]
+        plugin.cfg["base_urls"] = ["http://198.51.100.10:2455/v1"]
+
+        monkeypatch.setattr(plugin.core, "_HTTPSConnection", RecordingHTTPSConnection)
+        monkeypatch.delenv("no_proxy", raising=False)
+        monkeypatch.delenv("NO_PROXY", raising=False)
+        monkeypatch.setenv("http_proxy", f"https://proxyuser:proxypass@127.0.0.1:{proxy_port}")
+
+        proxied = plugin.core.usage(bypass_cache=True)
+        assert proxied["requests"] == 77
+        assert len(created_https) == 1
+        host, port, timeout, ctx = created_https[0]
+        assert host == "127.0.0.1"
+        assert port == proxy_port
+        assert timeout == plugin.core._HTTP_TIMEOUT
+        assert isinstance(ctx, ssl.SSLContext)
+        assert ctx.check_hostname is True
+        assert ctx.verify_mode == ssl.CERT_REQUIRED
+        assert created_conns[0]._tunnel_host is None
+
+        expected_auth = "Basic " + base64.b64encode(b"proxyuser:proxypass").decode("ascii")
+        assert proxy_calls == [
+            (
+                "http://198.51.100.10:2455/v1/usage",
+                "198.51.100.10:2455",
+                "Bearer test-key",
+                expected_auth,
+            )
+        ]
+
+        https_pool_keys = list(plugin.core._http_pool.keys())
+        assert len(https_pool_keys) == 1
+        assert https_pool_keys[0][:3] == ("http", "198.51.100.10", 2455)
+        assert https_pool_keys[0][3].startswith("https://")
+        assert "proxypass" not in https_pool_keys[0][3]
+
+        # Switching to http:// on the same proxy host/port uses a separate pool key and HTTPConnection.
+        monkeypatch.setenv("http_proxy", f"http://proxyuser:proxypass@127.0.0.1:{proxy_port}")
+        via_http_proxy = plugin.core.usage(bypass_cache=True)
+        assert via_http_proxy["requests"] == 77
+        assert len(created_https) == 1
+        assert len(plugin.core._http_pool) == 2
+        schemes = {k[3].split("://", 1)[0] for k in plugin.core._http_pool}
+        assert schemes == {"http", "https"}
+
+        # Default proxy ports match scheme when omitted.
+        monkeypatch.setenv("http_proxy", "https://proxy.example")
+        resolved_https = plugin.core._resolve_proxy("http", "lb.example", 80)
+        assert resolved_https is not None
+        assert resolved_https.scheme == "https"
+        assert resolved_https.port == 443
+        assert resolved_https.url == "https://proxy.example:443"
+
+        monkeypatch.setenv("http_proxy", "http://proxy.example")
+        resolved_http = plugin.core._resolve_proxy("http", "lb.example", 80)
+        assert resolved_http is not None
+        assert resolved_http.scheme == "http"
+        assert resolved_http.port == 80
+        assert resolved_http.url == "http://proxy.example:80"
+
+        # HTTPS proxy for HTTPS upstream fails closed rather than downgrading CONNECT to plaintext.
+        monkeypatch.setenv("https_proxy", "https://proxy.example:8443")
+        with pytest.raises(plugin.core.CodexLbError):
+            plugin.core._resolve_proxy("https", "lb.example", 443)
+    finally:
+        plugin.core.clear_caches()
+        _stop_server(proxy_srv, proxy_thread)
+
+
+def test_malformed_proxy_url_raises_codex_lb_error(plugin, monkeypatch):
+    monkeypatch.delenv("no_proxy", raising=False)
+    monkeypatch.delenv("NO_PROXY", raising=False)
+    plugin.cfg["base_urls"] = ["http://lb.test:2455/v1"]
+
+    for bad_proxy in (
+        "http://[::1",
+        "https://[::1",
+        "http://proxy.example:notaport",
+        "http://proxy.example:99999",
+    ):
+        monkeypatch.setenv("http_proxy", bad_proxy)
+        with pytest.raises(plugin.core.CodexLbError, match="codex-lb unreachable: ValueError"):
+            plugin.core.usage(bypass_cache=True)
+
+    # Strict base_urls filters malformed URLs, and _parse_target defends directly too.
+    monkeypatch.delenv("http_proxy", raising=False)
+    plugin.cfg["base_urls"] = ["http://[::1/v1"]
+    assert plugin.core.base_urls() == []
+    with pytest.raises(plugin.core.CodexLbError, match="codex-lb unreachable: ValueError"):
+        plugin.core._request("GET", "/usage", base_url="http://[::1/v1", key="test-key")
+
+
+def test_invalid_hostname_and_acquire_connection_error_raise_codex_lb_error(plugin, monkeypatch):
+    monkeypatch.delenv("no_proxy", raising=False)
+    monkeypatch.delenv("NO_PROXY", raising=False)
+    plugin.cfg["base_urls"] = ["http://lb.test:2455/v1"]
+
+    for bad_proxy in (
+        "http://bad host:8080",
+        "http://bad\nhost:8080",
+        "http://proxy\x7f.example:8080",
+    ):
+        monkeypatch.setenv("http_proxy", bad_proxy)
+        with pytest.raises(plugin.core.CodexLbError, match="codex-lb unreachable: InvalidURL"):
+            plugin.core.usage(bypass_cache=True)
+
+    # Target URL with whitespace hostname is rejected by base_urls and by _acquire_connection() directly.
+    monkeypatch.delenv("http_proxy", raising=False)
+    plugin.cfg["base_urls"] = ["http://bad host:2455/v1"]
+    assert plugin.core.base_urls() == []
+    with pytest.raises(plugin.core.CodexLbError, match="codex-lb unreachable: InvalidURL"):
+        plugin.core._request("GET", "/usage", base_url="http://bad host:2455/v1", key="test-key")
+
+    # Defense-in-depth: InvalidURL raised directly by _acquire_connection() is translated cleanly.
+    plugin.cfg["base_urls"] = ["http://lb.test:2455/v1"]
+
+    def fail_acquire(pool_key, proxy=None):
+        raise http.client.InvalidURL("invalid host")
+
+    monkeypatch.setattr(plugin.core, "_acquire_connection", fail_acquire)
+    with pytest.raises(plugin.core.CodexLbError, match="codex-lb unreachable: InvalidURL"):
+        plugin.core.usage(bypass_cache=True)
+
+
+def test_resolve_proxy_rejects_raw_control_chars_and_ignores_space_only(plugin, monkeypatch):
+    monkeypatch.delenv("no_proxy", raising=False)
+    monkeypatch.delenv("NO_PROXY", raising=False)
+    monkeypatch.delenv("HTTP_PROXY", raising=False)
+
+    # Space-only proxy values are treated as unconfigured.
+    monkeypatch.setenv("http_proxy", "   ")
+    assert plugin.core._resolve_proxy("http", "lb.test", 80) is None
+
+    # Leading, embedded, trailing, or standalone control characters fail closed.
+    for bad_proxy in (
+        "http://127.0.0.1:8080\n",
+        "\thttp://127.0.0.1:8080",
+        "\n",
+        "  \t  ",
+    ):
+        monkeypatch.setenv("http_proxy", bad_proxy)
+        with pytest.raises(plugin.core.CodexLbError, match="codex-lb unreachable: InvalidURL"):
+            plugin.core._resolve_proxy("http", "lb.test", 80)
+
+    # proxy_bypass still takes precedence over control-character rejection.
+    monkeypatch.setenv("no_proxy", "lb.test")
+    monkeypatch.setenv("http_proxy", "http://127.0.0.1:8080\n")
+    assert plugin.core._resolve_proxy("http", "lb.test", 80) is None
+
+
+def test_failed_redeem_precheck_still_invalidates_read_cache(plugin, monkeypatch):
+    state = _make_keepalive_state()
+    state["usage_count_by_auth"] = {"Bearer test-key": 10}
+    state["credits"] = []
+    srv, thread = _serve_keepalive(state)
+    try:
+        plugin.cfg["base_urls"] = [f"http://127.0.0.1:{srv.server_address[1]}/v1"]
+        plugin.cfg["mode"] = "read_write"
+
+        real_reset_credits = plugin.core.reset_credits
+
+        def repopulate_during_precheck(bypass_cache=False, *, cfg=None):
+            # Simulate a concurrent reader refilling the cache while redeem() runs its pre-check.
+            plugin.core.usage(cfg=cfg)
+            assert plugin.core._read_cache
+            return real_reset_credits(bypass_cache=bypass_cache, cfg=cfg)
+
+        monkeypatch.setattr(plugin.core, "reset_credits", repopulate_during_precheck)
+
+        # Case 1: missing credit (404) during pre-check must still clear cache in finally.
+        with pytest.raises(plugin.core.CodexLbError) as err:
+            plugin.core.redeem("acc1", "r1")
+        assert err.value.status == 404
+        assert not plugin.core._read_cache
+        state["usage_count_by_auth"] = {"Bearer test-key": 11}
+        assert plugin.core.usage()["requests"] == 11
+
+        # Case 2: upstream 500 error during pre-check must also clear cache in finally.
+        def failing_precheck(bypass_cache=False, *, cfg=None):
+            plugin.core.usage(cfg=cfg)
+            assert plugin.core._read_cache
+            raise plugin.core.CodexLbError("codex-lb answered HTTP 500 for /reset-credit", 500)
+
+        monkeypatch.setattr(plugin.core, "reset_credits", failing_precheck)
+        with pytest.raises(plugin.core.CodexLbError) as err:
+            plugin.core.redeem("acc1", "r1")
+        assert err.value.status == 500
+        assert not plugin.core._read_cache
+        state["usage_count_by_auth"] = {"Bearer test-key": 12}
+        assert plugin.core.usage()["requests"] == 12
+    finally:
+        plugin.core.clear_caches()
+        _stop_server(srv, thread)
+
+
+def test_desktop_plugin_404_after_configured_disables_usage_and_credits_polling():
+    node = shutil.which("node")
+    assert node is not None, "node is required to verify desktop/plugin.js"
+    plugin_js = ROOT / "desktop" / "plugin.js"
+    script = r"""
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import vm from 'node:vm'
+
+const source = fs.readFileSync(process.argv[1], 'utf8')
+const calls = []
+let currentStatus = null
+
+function collectTree(node) {
+  if (!node || typeof node !== 'object') return
+  if (typeof node.type === 'function') {
+    collectTree(node.type(node.props || {}))
+    return
+  }
+  const children = node.props?.children
+  if (Array.isArray(children)) {
+    for (const child of children) collectTree(child)
+  } else if (children) {
+    collectTree(children)
+  }
+}
+
+const sdkExports = {
+  Badge: () => null,
+  Button: () => null,
+  ConfirmDialog: () => null,
+  EmptyState: () => null,
+  host: { navigate: () => {}, notify: () => {} },
+  relativeTime: () => 'soon',
+  ROUTES_AREA: 'routes',
+  SIDEBAR_NAV_AREA: 'sidebar',
+  STATUSBAR_AREAS: { right: 'right' },
+  StatusDot: () => null,
+  Tip: ({ children }) => children || null,
+  useMutation: () => ({ mutateAsync: async () => ({}) }),
+  useQueryClient: () => ({ invalidateQueries: () => {} }),
+  useQuery(opts) {
+    calls.push(opts)
+    const key = opts.queryKey?.[1]
+    if (key === 'status') return currentStatus
+    if (key === 'usage') {
+      return {
+        data: { pool_remaining_percent: { primary: 50, secondary: 40 } },
+        isError: false,
+        refetch: () => {}
+      }
+    }
+    if (key === 'credits') return { data: { credits: [] }, isError: false, isLoading: false }
+    return { data: null, isError: false }
+  }
+}
+
+const reactExports = {
+  useEffect: () => {},
+  useRef: init => ({ current: init }),
+  useState: init => [init, () => {}]
+}
+
+const jsxExports = {
+  jsx: (type, props) => ({ type, props }),
+  jsxs: (type, props) => ({ type, props })
+}
+
+const mod = new vm.SourceTextModule(source, { identifier: 'desktop/plugin.js' })
+await mod.link(async specifier => {
+  const table = {
+    '@hermes/plugin-sdk': sdkExports,
+    'react': reactExports,
+    'react/jsx-runtime': jsxExports
+  }[specifier]
+  if (!table) throw new Error(`unexpected import: ${specifier}`)
+  const synth = new vm.SyntheticModule(Object.keys(table), function () {
+    for (const [k, v] of Object.entries(table)) this.setExport(k, v)
+  })
+  return synth
+})
+await mod.evaluate()
+
+const registered = {}
+mod.namespace.default.register({
+  rest: async () => ({}),
+  registerMany(items) {
+    for (const item of items) registered[item.id] = item
+  }
+})
+
+function renderChip() {
+  const el = registered.chip.render()
+  return typeof el?.type === 'function' ? el.type(el.props || {}) : el
+}
+
+// 1. Configured status without error enables usage and credits polling.
+calls.length = 0
+currentStatus = {
+  data: { configured: true, mode: 'read_write', tiers: {} },
+  error: null,
+  isLoading: false,
+  refetch: () => {}
+}
+collectTree(registered.page.render())
+const chipOk = renderChip()
+assert.notEqual(chipOk, null)
+const okUsage = calls.filter(c => c.queryKey?.[1] === 'usage')
+const okCredits = calls.filter(c => c.queryKey?.[1] === 'credits')
+assert.equal(okUsage.length, 2)
+assert.ok(okUsage.every(c => c.enabled === true))
+assert.equal(okCredits.length, 1)
+assert.equal(okCredits[0].enabled, true)
+
+// 2. Cached {configured: true} + 404 error disables usage and credits polling and hides chip.
+calls.length = 0
+const err404 = Object.assign(new Error('404 Not Found'), { status: 404 })
+currentStatus = {
+  data: { configured: true, mode: 'read_write', tiers: {} },
+  error: err404,
+  isLoading: false,
+  refetch: () => {}
+}
+collectTree(registered.page.render())
+const chip404 = renderChip()
+assert.equal(chip404, null)
+const disabledUsage = calls.filter(c => c.queryKey?.[1] === 'usage')
+const disabledCredits = calls.filter(c => c.queryKey?.[1] === 'credits')
+const statusOpts = calls.find(c => c.queryKey?.[1] === 'status')
+assert.equal(disabledUsage.length, 2)
+assert.ok(disabledUsage.every(c => c.enabled === false))
+assert.equal(disabledCredits.length, 1)
+assert.equal(disabledCredits[0].enabled, false)
+assert.equal(statusOpts.refetchInterval({ state: { data: { configured: true }, error: err404 } }), false)
+assert.equal(disabledUsage[0].refetchInterval({ state: { error: err404 } }), false)
+assert.equal(disabledCredits[0].refetchInterval({ state: { error: err404 } }), false)
+
+// 3. Cached {configured: true} + non-404 error (502) keeps usage and credits polling enabled.
+calls.length = 0
+const err502 = Object.assign(new Error('502 Bad Gateway'), { status: 502 })
+currentStatus = {
+  data: { configured: true, mode: 'read_only', tiers: {} },
+  error: err502,
+  isLoading: false,
+  refetch: () => {}
+}
+collectTree(registered.page.render())
+const chip502 = renderChip()
+assert.notEqual(chip502, null)
+const retryUsage = calls.filter(c => c.queryKey?.[1] === 'usage')
+const retryCredits = calls.filter(c => c.queryKey?.[1] === 'credits')
+assert.equal(retryUsage.length, 2)
+assert.ok(retryUsage.every(c => c.enabled === true))
+assert.equal(retryCredits.length, 1)
+assert.equal(retryCredits[0].enabled, true)
+"""
+    proc = subprocess.run(  # noqa: S603 - fixed local node binary verifying desktop/plugin.js
+        [node, "--experimental-vm-modules", "--input-type=module", "-e", script, str(plugin_js)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"node verification failed:\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"

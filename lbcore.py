@@ -9,21 +9,28 @@ child, so nothing here may live only in memory: per-session state goes through
 
 from __future__ import annotations
 
+import base64
+import collections
+import contextlib
+import contextvars
 import copy
+import hashlib
 import http.client
+import inspect
 import ipaddress
 import json
 import logging
 import math
 import os
 import re
+import socket
+import ssl
 import sys
 import threading
 import time
-import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from typing import Any, Literal
 
@@ -39,6 +46,11 @@ _LITERAL_PREFIX = "literal:"  # bijective escape for literal served tiers collid
 _MAX_REDEEM_HISTORY = 500
 _HTTP_TIMEOUT = 10.0
 _MAX_BODY = 1 << 20
+_READ_CACHE_TTL = 5.0
+_READ_CACHE_MAX_ENTRIES = 64
+_POOL_MAX_IDLE_PER_HOST = 4
+_POOL_MAX_HOSTS = 8
+_POOL_IDLE_TTL = 60.0
 MAX_CREDIT_ID_LENGTH = 256
 _SETTINGS_CACHE_MAX = 32
 _DB_INIT_CACHE_MAX = 32
@@ -47,8 +59,9 @@ _TURN_WINDOW_PRUNE_BATCH = 256
 _MAX_TURN_WINDOW_ROWS = 10_000
 _ENV_REF_RE = re.compile(r"\$\{([^}]+)\}")
 _NON_ENV_SOURCE_RE = re.compile(r"^[a-z][a-z0-9_-]*:")
+_ACTIVE_CFG: contextvars.ContextVar[Mapping[str, Any] | None] = contextvars.ContextVar("codex_lb_cfg", default=None)
 _redeem_lock = threading.Lock()
-_in_flight = set()
+_redeem_in_flight: set[tuple[Any, str, str]] = set()
 
 
 # ── config ──────────────────────────────────────────────────────────────────────
@@ -254,6 +267,23 @@ def settings(*, bypass_cache: bool = False) -> dict[str, Any]:
 _DEFAULT_SETTINGS = settings
 
 
+def _current_settings(cfg: Mapping[str, Any] | None = None) -> Mapping[str, Any]:
+    if cfg is not None:
+        return cfg
+    scoped = _ACTIVE_CFG.get()
+    return scoped if scoped is not None else settings()
+
+
+@contextmanager
+def using_settings(cfg: Mapping[str, Any]) -> Iterator[None]:
+    """Bind a pre-loaded settings mapping for the current request/context."""
+    token = _ACTIVE_CFG.set(cfg)
+    try:
+        yield
+    finally:
+        _ACTIVE_CFG.reset(token)
+
+
 def _norm_url(url: Any) -> str:
     if not isinstance(url, str):
         return ""
@@ -283,7 +313,7 @@ def _norm_url(url: Any) -> str:
 
 
 def base_urls(cfg: Mapping[str, Any] | None = None) -> list[str]:
-    raw = (cfg if cfg is not None else settings()).get("base_urls")
+    raw = _current_settings(cfg).get("base_urls")
     if isinstance(raw, str):
         raw = [raw]
     elif not isinstance(raw, (list, tuple, set)):
@@ -297,12 +327,12 @@ def is_codex_lb_url(url: Any, cfg: Mapping[str, Any] | None = None) -> bool:
 
 
 def default_fast(cfg: Mapping[str, Any] | None = None) -> str:
-    value = str((cfg if cfg is not None else settings()).get("default_fast") or "off").strip().lower()
+    value = str(_current_settings(cfg).get("default_fast") or "off").strip().lower()
     return value if value in FAST_MODES else "off"
 
 
 def mode(cfg: Mapping[str, Any] | None = None) -> str:
-    value = str((cfg if cfg is not None else settings()).get("mode") or "read_only").strip().lower()
+    value = str(_current_settings(cfg).get("mode") or "read_only").strip().lower()
     return "read_write" if value == "read_write" else "read_only"
 
 
@@ -791,27 +821,224 @@ def _finite_float(token: str) -> float:
     return value
 
 
-class _RejectRedirects(urllib.request.HTTPRedirectHandler, urllib.request.HTTPErrorProcessor):
-    """Dispatch HTTP status codes and finish redirects at the original response."""
+class _InFlight:
+    __slots__ = ("event", "value", "error", "generation", "waiters")
 
-    def http_error_302(self, req, fp, code, msg, headers):
-        fp.close()
-        raise CodexLbError(f"codex-lb answered HTTP {code}", code)
-
-    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
-
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return self.http_error_302(req, fp, code, msg, headers)
+    def __init__(self, generation: int) -> None:
+        self.event = threading.Event()
+        self.value: Any = None
+        self.error: BaseException | None = None
+        self.generation = generation
+        self.waiters = 0
 
 
-_HTTP_OPENER = urllib.request.OpenerDirector()
-_HTTP_OPENER.add_handler(urllib.request.HTTPHandler())
-_HTTP_OPENER.add_handler(urllib.request.HTTPSHandler())
-_HTTP_OPENER.add_handler(urllib.request.HTTPDefaultErrorHandler())
-_HTTP_OPENER.add_handler(_RejectRedirects())
+class _ProxyConfig:
+    __slots__ = ("url", "scheme", "host", "port", "auth")
+
+    def __init__(self, url: str, scheme: str, host: str, port: int, auth: str | None) -> None:
+        self.url = url
+        self.scheme = scheme
+        self.host = host
+        self.port = port
+        self.auth = auth
 
 
-def _request(method: str, path: str, body: dict | None = None, cfg: Mapping[str, Any] | None = None) -> Any:
+_RETRYABLE_KEEPALIVE_ERRORS = (
+    http.client.RemoteDisconnected,
+    http.client.BadStatusLine,
+    http.client.CannotSendRequest,
+    http.client.ResponseNotReady,
+    BrokenPipeError,
+    ConnectionResetError,
+)
+
+_ssl_context_lock = threading.Lock()
+_ssl_context: ssl.SSLContext | None = None
+
+_pool_lock = threading.Lock()
+_http_pool: dict[tuple[str, str, int, str], collections.deque[tuple[http.client.HTTPConnection, float]]] = {}
+
+_cache_lock = threading.Lock()
+_read_cache: dict[tuple[str, str, str], tuple[float, Any]] = {}
+_in_flight: dict[tuple[str, str, str], _InFlight] = {}
+_cache_generation = 0
+
+
+def _get_ssl_context() -> ssl.SSLContext:
+    global _ssl_context
+    if _ssl_context is None:
+        with _ssl_context_lock:
+            if _ssl_context is None:
+                _ssl_context = ssl.create_default_context()
+    return _ssl_context
+
+
+def _close_quietly(conn: http.client.HTTPConnection) -> None:
+    with contextlib.suppress(Exception):
+        conn.close()
+
+
+class _HTTPConnection(http.client.HTTPConnection):
+    def connect(self) -> None:
+        super().connect()
+        if self.sock is not None:
+            with contextlib.suppress(OSError):
+                self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+
+
+class _HTTPSConnection(http.client.HTTPSConnection):
+    def connect(self) -> None:
+        super().connect()
+        if self.sock is not None:
+            with contextlib.suppress(OSError):
+                self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+
+
+def _key_fingerprint(key: str) -> str:
+    return hashlib.sha256(key.encode("utf-8")).hexdigest()
+
+
+def _resolve_proxy(scheme: str, host: str, port: int) -> _ProxyConfig | None:
+    proxies = urllib.request.getproxies()
+    orig_proxy = proxies.get(scheme) or ""
+    if not orig_proxy:
+        return None
+    host_port = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+    if urllib.request.proxy_bypass(host_port) or urllib.request.proxy_bypass(host):
+        return None
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in orig_proxy):
+        raise CodexLbError("codex-lb unreachable: InvalidURL")
+    raw_proxy = orig_proxy.strip()
+    if not raw_proxy:
+        return None
+    proxy_str = raw_proxy if "://" in raw_proxy else f"http://{raw_proxy}"
+    try:
+        parsed = urllib.parse.urlsplit(proxy_str)
+        proxy_scheme = parsed.scheme.lower()
+        proxy_host = parsed.hostname
+        raw_port = parsed.port
+    except ValueError:
+        raise CodexLbError("codex-lb unreachable: ValueError") from None
+    if proxy_scheme not in ("http", "https"):
+        raise CodexLbError(f"Unsupported proxy URL scheme: {proxy_scheme or 'none'}")
+    if proxy_scheme == "https" and scheme == "https":
+        raise CodexLbError("Unsupported proxy configuration: HTTPS proxy for HTTPS target is not supported")
+    if not proxy_host:
+        raise CodexLbError("Invalid proxy URL: missing host")
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in proxy_host):
+        raise CodexLbError("codex-lb unreachable: InvalidURL")
+    proxy_port = (443 if proxy_scheme == "https" else 80) if raw_port is None else raw_port
+    proxy_auth: str | None = None
+    if parsed.username is not None:
+        user = urllib.parse.unquote(parsed.username)
+        password = urllib.parse.unquote(parsed.password or "")
+        token = base64.b64encode(f"{user}:{password}".encode()).decode("ascii")
+        proxy_auth = f"Basic {token}"
+    proxy_host_fmt = f"[{proxy_host}]" if ":" in proxy_host else proxy_host
+    auth_tag = f"{_key_fingerprint(proxy_auth)}@" if proxy_auth else ""
+    canonical_url = f"{proxy_scheme}://{auth_tag}{proxy_host_fmt}:{proxy_port}"
+    return _ProxyConfig(canonical_url, proxy_scheme, proxy_host, proxy_port, proxy_auth)
+
+
+def _new_connection(
+    scheme: str, host: str, port: int, proxy: _ProxyConfig | None = None
+) -> http.client.HTTPConnection:
+    if proxy is not None:
+        if scheme == "https":
+            if proxy.scheme == "https":
+                raise CodexLbError("Unsupported proxy configuration: HTTPS proxy for HTTPS target is not supported")
+            conn = _HTTPSConnection(proxy.host, proxy.port, timeout=_HTTP_TIMEOUT, context=_get_ssl_context())
+            tunnel_headers = {"Proxy-Authorization": proxy.auth} if proxy.auth else None
+            conn.set_tunnel(host, port, headers=tunnel_headers)
+            return conn
+        if proxy.scheme == "https":
+            return _HTTPSConnection(proxy.host, proxy.port, timeout=_HTTP_TIMEOUT, context=_get_ssl_context())
+        return _HTTPConnection(proxy.host, proxy.port, timeout=_HTTP_TIMEOUT)
+    if scheme == "https":
+        return _HTTPSConnection(host, port, timeout=_HTTP_TIMEOUT, context=_get_ssl_context())
+    return _HTTPConnection(host, port, timeout=_HTTP_TIMEOUT)
+
+
+def _acquire_connection(
+    pool_key: tuple[str, str, int, str], proxy: _ProxyConfig | None = None
+) -> tuple[http.client.HTTPConnection, bool]:
+    now = time.monotonic()
+    stale: list[http.client.HTTPConnection] = []
+    chosen: http.client.HTTPConnection | None = None
+    with _pool_lock:
+        bucket = _http_pool.get(pool_key)
+        while bucket:
+            conn, last_used = bucket.pop()
+            if now - last_used <= _POOL_IDLE_TTL and conn.sock is not None:
+                chosen = conn
+                break
+            stale.append(conn)
+        if bucket is not None and not bucket:
+            _http_pool.pop(pool_key, None)
+    for conn in stale:
+        _close_quietly(conn)
+    if chosen is not None:
+        return chosen, True
+    scheme, host, port, _ = pool_key
+    return _new_connection(scheme, host, port, proxy=proxy), False
+
+
+def _release_connection(pool_key: tuple[str, str, int, str], conn: http.client.HTTPConnection) -> None:
+    if conn.sock is None:
+        _close_quietly(conn)
+        return
+    now = time.monotonic()
+    evicted: list[http.client.HTTPConnection] = []
+    with _pool_lock:
+        bucket = _http_pool.get(pool_key)
+        if bucket is None:
+            while len(_http_pool) >= _POOL_MAX_HOSTS:
+                old_key = next(iter(_http_pool))
+                evicted.extend(c for c, _ in _http_pool.pop(old_key))
+            bucket = collections.deque()
+            _http_pool[pool_key] = bucket
+        while len(bucket) >= _POOL_MAX_IDLE_PER_HOST:
+            old_conn, _ = bucket.popleft()
+            evicted.append(old_conn)
+        bucket.append((conn, now))
+    for old_conn in evicted:
+        _close_quietly(old_conn)
+
+
+def _close_http_pool() -> None:
+    conns: list[http.client.HTTPConnection] = []
+    with _pool_lock:
+        for bucket in _http_pool.values():
+            conns.extend(c for c, _ in bucket)
+        _http_pool.clear()
+    for conn in conns:
+        _close_quietly(conn)
+
+
+def _clear_read_cache() -> None:
+    global _cache_generation
+    with _cache_lock:
+        _cache_generation += 1
+        _read_cache.clear()
+        _in_flight.clear()
+
+
+def clear_caches() -> None:
+    """Clear read coalescing caches and close all idle pooled HTTP connections."""
+    _clear_read_cache()
+    _close_http_pool()
+
+
+def _prune_read_cache_locked(now: float) -> None:
+    expired = [k for k, (expires_at, _) in _read_cache.items() if expires_at <= now]
+    for k in expired:
+        _read_cache.pop(k, None)
+    while len(_read_cache) >= _READ_CACHE_MAX_ENTRIES:
+        oldest_key = min(_read_cache, key=lambda k: _read_cache[k][0])
+        _read_cache.pop(oldest_key, None)
+
+
+def _endpoint_credentials(cfg: Mapping[str, Any] | None = None) -> tuple[str, str]:
     urls = base_urls(cfg)
     if not urls:
         raise CodexLbError(
@@ -820,42 +1047,180 @@ def _request(method: str, path: str, body: dict | None = None, cfg: Mapping[str,
     key = api_key()
     if not key:
         raise CodexLbError(f"No API key: set {SECRET_NAME} in the plugin's settings", 503, source="local")
-    data = json.dumps(body).encode() if body is not None else None
+    return urls[0], key
+
+
+def _parse_target(base_url: str, path: str) -> tuple[str, str, int, str]:
     try:
-        req = urllib.request.Request(  # noqa: S310 - base_urls selects HTTP(S) and the opener handles only HTTP(S)
-            urls[0] + path,
-            data=data,
-            method=method,
-            headers={
-                "Authorization": f"Bearer {key}",
-                "Accept": "application/json",
-                **({"Content-Type": "application/json"} if data is not None else {}),
-            },
-        )
-        with _HTTP_OPENER.open(req, timeout=_HTTP_TIMEOUT) as resp:
+        parsed = urllib.parse.urlsplit(base_url + path)
+        scheme = parsed.scheme.lower()
+        host = parsed.hostname
+        raw_port = parsed.port
+    except ValueError:
+        raise CodexLbError("codex-lb unreachable: ValueError") from None
+    if scheme not in ("http", "https"):
+        raise CodexLbError(f"Unsupported codex-lb URL scheme: {scheme or 'none'}")
+    if not host:
+        raise CodexLbError("Invalid codex-lb base URL: missing host")
+    port = (443 if scheme == "https" else 80) if raw_port is None else raw_port
+    target = parsed.path or "/"
+    if parsed.query:
+        target = f"{target}?{parsed.query}"
+    return scheme, host, port, target
+
+
+def _request(
+    method: str,
+    path: str,
+    body: dict | None = None,
+    *,
+    cfg: Mapping[str, Any] | None = None,
+    base_url: str | None = None,
+    key: str | None = None,
+) -> Any:
+    if base_url is None or key is None:
+        resolved_url, resolved_key = _endpoint_credentials(cfg)
+        base_url = base_url if base_url is not None else resolved_url
+        key = key if key is not None else resolved_key
+    scheme, host, port, target = _parse_target(base_url, path)
+    proxy = _resolve_proxy(scheme, host, port)
+    pool_key = (scheme, host, port, proxy.url if proxy is not None else "")
+    data = json.dumps(body).encode() if body is not None else None
+    headers = {
+        "Authorization": f"Bearer {key}",
+        "Accept": "application/json",
+        "Connection": "keep-alive",
+        **({"Content-Type": "application/json"} if data is not None else {}),
+    }
+    if proxy is not None and scheme == "http":
+        host_fmt = f"[{host}]" if ":" in host else host
+        authority = host_fmt if port == 80 else f"{host_fmt}:{port}"
+        request_target = f"http://{authority}{target}"
+        if proxy.auth:
+            headers["Proxy-Authorization"] = proxy.auth
+    else:
+        request_target = target
+    for attempt in range(2):
+        conn: http.client.HTTPConnection | None = None
+        resp: http.client.HTTPResponse | None = None
+        reused = False
+        keep = False
+        try:
+            if attempt == 0:
+                conn, reused = _acquire_connection(pool_key, proxy=proxy)
+            else:
+                conn, reused = _new_connection(scheme, host, port, proxy=proxy), False
+            conn.request(method, request_target, body=data, headers=headers)
+            resp = conn.getresponse()
+            status = resp.status
+            if status < 200 or status >= 300:
+                raise CodexLbError(f"codex-lb answered HTTP {status} for {path}", status)
+            declared_length = None if resp.chunked else resp.length
+            if declared_length is not None and declared_length > _MAX_BODY:
+                raise CodexLbError("codex-lb response too large")
             raw = resp.read(_MAX_BODY + 1)
             if len(raw) > _MAX_BODY:
                 raise CodexLbError("codex-lb response too large")
+            if declared_length is not None and len(raw) < declared_length:
+                raise CodexLbError("codex-lb unreachable: IncompleteRead")
             try:
-                return json.loads(raw or b"null", parse_constant=_finite_float, parse_float=_finite_float)
+                parsed = json.loads(raw or b"null", parse_constant=_finite_float, parse_float=_finite_float)
             except ValueError:
                 raise CodexLbError(f"Invalid upstream response for {path}") from None
-    except urllib.error.HTTPError as exc:
-        try:
-            raise CodexLbError(f"codex-lb answered HTTP {exc.code} for {path}", exc.code) from None
-        finally:
-            exc.close()
-    except TimeoutError:
-        raise CodexLbTimeout() from None
-    except urllib.error.URLError as exc:
-        if isinstance(exc.reason, TimeoutError):
+            keep = not resp.will_close and resp.isclosed() and conn.sock is not None
+            return parsed
+        except CodexLbError:
+            keep = False
+            raise
+        except _RETRYABLE_KEEPALIVE_ERRORS as exc:
+            keep = False
+            if attempt == 0 and reused and method == "GET":
+                continue
+            raise CodexLbError(f"codex-lb unreachable: {type(exc).__name__}") from None
+        except TimeoutError:
+            keep = False
             raise CodexLbTimeout() from None
-        raise CodexLbError("codex-lb unreachable: URLError") from None
-    except (OSError, ValueError, http.client.HTTPException) as exc:
-        raise CodexLbError(f"codex-lb unreachable: {type(exc).__name__}") from None
+        except (http.client.HTTPException, OSError, ValueError) as exc:
+            keep = False
+            raise CodexLbError(f"codex-lb unreachable: {type(exc).__name__}") from None
+        finally:
+            if resp is not None and not keep:
+                with contextlib.suppress(Exception):
+                    resp.close()
+            if conn is not None:
+                if keep:
+                    _release_connection(pool_key, conn)
+                else:
+                    _close_quietly(conn)
+    raise CodexLbError("codex-lb unreachable: retry exhausted")
 
 
 _DEFAULT_REQUEST = _request
+
+
+def _cached_read(
+    endpoint: str,
+    fetcher: Callable[[str, str], Any],
+    *,
+    bypass_cache: bool = False,
+    cfg: Mapping[str, Any] | None = None,
+) -> Any:
+    base_url, key = _endpoint_credentials(cfg)
+    if bypass_cache:
+        return copy.deepcopy(fetcher(base_url, key))
+
+    cache_key = (endpoint, base_url, _key_fingerprint(key))
+    now = time.monotonic()
+    flight: _InFlight | None = None
+    is_leader = False
+
+    with _cache_lock:
+        cached = _read_cache.get(cache_key)
+        if cached is not None:
+            expires_at, value = cached
+            if now < expires_at:
+                return copy.deepcopy(value)
+            _read_cache.pop(cache_key, None)
+
+        flight = _in_flight.get(cache_key)
+        if flight is None:
+            flight = _InFlight(_cache_generation)
+            _in_flight[cache_key] = flight
+            is_leader = True
+        else:
+            flight.waiters += 1
+
+    if not is_leader:
+        flight.event.wait()
+        if flight.error is not None:
+            if isinstance(flight.error, CodexLbTimeout):
+                raise CodexLbTimeout() from None
+            if isinstance(flight.error, CodexLbError):
+                raise CodexLbError(str(flight.error), flight.error.status, source=flight.error.source) from None
+            raise flight.error
+        return copy.deepcopy(flight.value)
+
+    try:
+        result = fetcher(base_url, key)
+        stored = copy.deepcopy(result)
+        returned = copy.deepcopy(stored)
+        with _cache_lock:
+            finish_now = time.monotonic()
+            if flight.generation == _cache_generation and _READ_CACHE_TTL > 0:
+                _prune_read_cache_locked(finish_now)
+                _read_cache[cache_key] = (finish_now + _READ_CACHE_TTL, stored)
+            flight.value = stored
+            if _in_flight.get(cache_key) is flight:
+                _in_flight.pop(cache_key, None)
+        return returned
+    except BaseException as exc:
+        flight.error = exc
+        with _cache_lock:
+            if _in_flight.get(cache_key) is flight:
+                _in_flight.pop(cache_key, None)
+        raise
+    finally:
+        flight.event.set()
 
 
 # Paths below are relative to the configured base URL, which ends in ``/v1`` (the model
@@ -891,8 +1256,12 @@ def _usage_limit(entry: Mapping) -> dict:
     return limit
 
 
-def usage() -> dict[str, Any]:
-    raw = _request("GET", "/usage")
+def _fetch_usage(base_url: str, key: str) -> dict[str, Any]:
+    raw = (
+        _request("GET", "/usage", base_url=base_url, key=key)
+        if _request is _DEFAULT_REQUEST
+        else _request("GET", "/usage")
+    )
     if not isinstance(raw, Mapping):
         raise CodexLbError("unexpected /v1/usage response")
     pool = raw.get("account_pool_usage")
@@ -918,6 +1287,10 @@ def usage() -> dict[str, Any]:
     }
 
 
+def usage(bypass_cache: bool = False, *, cfg: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    return _cached_read("usage", _fetch_usage, bypass_cache=bypass_cache, cfg=cfg)
+
+
 def mask_email(email: Any) -> str:
     text = str(email or "")
     name, _, domain = text.partition("@")
@@ -926,9 +1299,9 @@ def mask_email(email: Any) -> str:
     return f"{name[:2]}…@{domain}"
 
 
-def _reset_credits(cfg: Mapping[str, Any] | None = None) -> list[dict[str, Any]]:
+def _fetch_reset_credits(base_url: str, key: str) -> list[dict[str, Any]]:
     raw = (
-        _request("GET", "/reset-credit", cfg=cfg)
+        _request("GET", "/reset-credit", base_url=base_url, key=key)
         if _request is _DEFAULT_REQUEST
         else _request("GET", "/reset-credit")
     )
@@ -953,8 +1326,8 @@ def _reset_credits(cfg: Mapping[str, Any] | None = None) -> list[dict[str, Any]]
     return credits
 
 
-def reset_credits() -> list[dict[str, Any]]:
-    return _reset_credits()
+def reset_credits(bypass_cache: bool = False, *, cfg: Mapping[str, Any] | None = None) -> list[dict[str, Any]]:
+    return _cached_read("reset_credits", _fetch_reset_credits, bypass_cache=bypass_cache, cfg=cfg)
 
 
 _DEFAULT_RESET_CREDITS = reset_credits
@@ -986,18 +1359,28 @@ def _claim_credit(account_id: str, redeem_id: str):
 
     key = (get_hermes_home().resolve(), account_id, redeem_id)
     with _redeem_lock:
-        if key in _in_flight:
+        if key in _redeem_in_flight:
             raise CodexLbError("That reset credit is already being redeemed", 409, source="local")
-        _in_flight.add(key)
+        _redeem_in_flight.add(key)
     try:
         yield
     finally:
         with _redeem_lock:
-            _in_flight.remove(key)
+            _redeem_in_flight.remove(key)
 
 
 def _fresh_settings() -> dict[str, Any]:
     return settings(bypass_cache=True) if settings is _DEFAULT_SETTINGS else settings()
+
+
+def _redeem_lookup_credits(cfg: Mapping[str, Any]) -> list[dict[str, Any]]:
+    if reset_credits is _DEFAULT_RESET_CREDITS:
+        return reset_credits(bypass_cache=True, cfg=cfg)
+    try:
+        inspect.signature(reset_credits).bind(bypass_cache=True, cfg=cfg)
+    except (TypeError, ValueError):
+        return reset_credits()
+    return reset_credits(bypass_cache=True, cfg=cfg)
 
 
 def _require_write_mode(cfg: Mapping[str, Any] | None = None) -> None:
@@ -1022,29 +1405,33 @@ def redeem(account_id: str, redeem_id: str) -> dict[str, Any]:
     cfg = _fresh_settings()
     _require_write_mode(cfg)
     with _claim_credit(account_id, redeem_id):
-        credits = _reset_credits(cfg) if reset_credits is _DEFAULT_RESET_CREDITS else reset_credits()
-        match = next(
-            (c for c in credits if c["account_id"] == account_id and c["redeem_id"] == redeem_id), None
-        )
-        if match is None:
-            raise CodexLbError("That reset credit is not available any more", 404, source="local")
-        cfg = _fresh_settings()
-        _require_write_mode(cfg)
+        _clear_read_cache()
         try:
-            body = {"account_id": account_id, "redeem_id": redeem_id}
-            raw = (
-                _request("POST", "/reset-credit", body, cfg=cfg)
-                if _request is _DEFAULT_REQUEST
-                else _request("POST", "/reset-credit", body)
+            credits = _redeem_lookup_credits(cfg)
+            match = next(
+                (c for c in credits if c["account_id"] == account_id and c["redeem_id"] == redeem_id), None
             )
-            if not _redemption_confirmed(raw):
-                raise CodexLbError("Upstream response did not confirm reset credit redemption")
-        except CodexLbError as exc:
+            if match is None:
+                raise CodexLbError("That reset credit is not available any more", 404, source="local")
+            cfg = _fresh_settings()
+            _require_write_mode(cfg)
             try:
-                log_redeem(match["account"], False, str(exc))
-            except Exception:
-                log.warning("Could not log the unsuccessful redemption attempt")
-            raise
+                body = {"account_id": account_id, "redeem_id": redeem_id}
+                raw = (
+                    _request("POST", "/reset-credit", body, cfg=cfg)
+                    if _request is _DEFAULT_REQUEST
+                    else _request("POST", "/reset-credit", body)
+                )
+                if not _redemption_confirmed(raw):
+                    raise CodexLbError("Upstream response did not confirm reset credit redemption")
+            except CodexLbError as exc:
+                try:
+                    log_redeem(match["account"], False, str(exc))
+                except Exception:
+                    log.warning("Could not log the unsuccessful redemption attempt")
+                raise
+        finally:
+            _clear_read_cache()
         result = _redeem_result(raw)
         response = {"account": match["account"], "result": result}
         try:
