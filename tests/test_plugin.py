@@ -22,7 +22,6 @@ import threading
 import time
 import types
 from contextlib import closing
-from contextvars import Context
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import Mock
@@ -235,12 +234,11 @@ def test_execution_never_fails_the_call_when_recording_breaks(plugin, monkeypatc
     assert plugin.mod._on_llm_execution(request=_request(), next_call=lambda r: sentinel, base_url=BASE) is sentinel
 
 
-def test_lbfast_command(plugin, monkeypatch):
-    monkeypatch.setattr(plugin.mod, "_session_id", lambda: "s9")
-    assert "on for this session" in plugin.mod._lbfast("on")
+def test_lbfast_command(plugin):
+    assert "on for this session" in plugin.mod._lbfast("on", session_id="s9")
     assert plugin.core.get_fast("s9") == "on"
-    assert "fast mode: on" in plugin.mod._lbfast("status")
-    assert plugin.mod._lbfast("bogus").startswith("Usage:")
+    assert "fast mode: on" in plugin.mod._lbfast("status", session_id="s9")
+    assert plugin.mod._lbfast("bogus", session_id="s9").startswith("Usage:")
 
 
 @pytest.mark.parametrize("failure", [sqlite3.OperationalError, OSError])
@@ -300,12 +298,11 @@ def test_middleware_respects_requested_tier(plugin, top, extra, expected):
 
 
 def test_lbfast_default_and_unavailable_storage(plugin, monkeypatch):
-    monkeypatch.setattr(plugin.mod, "_session_id", lambda: "s1")
-    assert "fast mode: off" in plugin.mod._lbfast()
-    assert plugin.mod._lbfast(17).startswith("Usage:")
+    assert "fast mode: off" in plugin.mod._lbfast(session_id="s1")
+    assert plugin.mod._lbfast(17, session_id="s1").startswith("Usage:")
     monkeypatch.setattr(plugin.core, "_db", Mock(side_effect=sqlite3.OperationalError()))
-    assert "unavailable" in plugin.mod._lbfast()
-    assert "unavailable" in plugin.mod._lbfast("on")
+    assert "unavailable" in plugin.mod._lbfast(session_id="s1")
+    assert "unavailable" in plugin.mod._lbfast("on", session_id="s1")
 
 
 # ── codex-lb client against a local fake ─────────────────────────────────────────
@@ -626,42 +623,27 @@ def test_empty_session_has_its_own_summary(plugin, monkeypatch):
     assert core.tier_summary("")["counts"] == []
     assert core.tier_summary("")["last"] is None
     assert core.tier_summary()["priority_requested"] == 1
-    monkeypatch.setattr(plugin.mod, "_session_id", lambda: "")
     monkeypatch.setattr(plugin.mod, "_status_text", lambda *_: pytest.fail("status needs an active session"))
     for command in ("", "status"):
         assert plugin.mod._lbfast(command) == "No active session."
 
 
-def test_session_id_uses_dispatcher_context(plugin, monkeypatch):
-    monkeypatch.setenv("HERMES_SESSION_ID", "process")
-    monkeypatch.setitem(sys.modules, "gateway.session_context", None)
-    assert plugin.mod._session_id() == ""
-    context = types.SimpleNamespace(get_session_env={"HERMES_SESSION_ID": "process"}.get)
-    monkeypatch.setitem(sys.modules, "gateway.session_context", context)
-    assert plugin.mod._session_id() == ""
-
-
-def test_lbfast_uses_the_explicit_or_bound_session(plugin, monkeypatch):
-    from gateway.session_context import scoped_current_session_id
+def test_lbfast_requires_the_dispatcher_session(plugin, monkeypatch):
     from hermes_cli.plugin_command_dispatch import invoke_plugin_command
 
-    monkeypatch.setenv("HERMES_SESSION_ID", "other-session")
-    fresh = Context()
+    monkeypatch.setenv("HERMES_SESSION_ID", "process-session")
+    context = types.SimpleNamespace(bound_session_env=lambda _: "bound-session", get_session_env=os.environ.get)
+    monkeypatch.setitem(sys.modules, "gateway.session_context", context)
     command = plugin.mod._lbfast
-    assert fresh.run(plugin.mod._session_id) == ""
-    with monkeypatch.context() as guard:
-        guard.setattr(plugin.core, "_db", lambda: pytest.fail("Session storage requires an active session"))
-        for arg in ("status", "on"):
-            assert fresh.run(command, arg) == "No active session."
+    for arg in ("status", "on"):
+        assert command(arg) == "No active session."
+        assert command(arg, session_id=" ") == "No active session."
+    assert not (Path(os.environ["HERMES_HOME"]) / "plugin-data").exists()
 
-    assert "on for this session" in fresh.run(invoke_plugin_command, command, "on", session_id=" explicit-session ")
-    assert "fast mode: on" in fresh.run(command, "status", session_id="explicit-session")
-    with scoped_current_session_id("bound-session"):
-        assert plugin.mod._session_id() == "bound-session"
-        assert "fast mode: off" in command("status", session_id=None)
-        assert "fast mode: on" in command("status", session_id="explicit-session")
-        assert command("on", session_id=" ") == "No active session."
-    assert plugin.core.get_fast("other-session") == "off"
+    assert "on for this session" in invoke_plugin_command(command, "on", session_id=" explicit-session ")
+    assert "fast mode: on" in command("status", session_id="explicit-session")
+    assert plugin.core.get_fast("process-session") == "off"
+    assert plugin.core.get_fast("bound-session") == "off"
 
 
 def test_listed_credits_have_complete_identifiers(plugin, monkeypatch):
@@ -801,7 +783,6 @@ def test_record_tier_bijective_literal_escaping_and_lbfast_status_rendering(plug
     core = plugin.core
     ticks = iter([10.0, 20.0, 30.0])
     monkeypatch.setattr(core.time, "time", lambda: next(ticks))
-    monkeypatch.setattr(plugin.mod, "_session_id", lambda: "s-esc")
 
     core.record_tier("s-esc", "priority", None)
     core.record_tier("s-esc", "priority", "unknown")
@@ -819,7 +800,7 @@ def test_record_tier_bijective_literal_escaping_and_lbfast_status_rendering(plug
         "unknown": 1,
     }
 
-    status = plugin.mod._lbfast("status")
+    status = plugin.mod._lbfast("status", session_id="s-esc")
     assert "reported tier for 3 priority request(s): 1 literal:unknown, 1 unknown, 1 none" in status
     assert "last request: asked priority, reported literal:unknown" in status
 
@@ -886,15 +867,13 @@ def test_legacy_db_migrates_literal_served_tiers_without_collision(plugin, monke
         ("literal:unknown", 1),
     ]
 
-    monkeypatch.setattr(plugin.mod, "_session_id", lambda: "s1")
-    s1_status = plugin.mod._lbfast("status")
+    s1_status = plugin.mod._lbfast("status", session_id="s1")
     assert (
         "reported tier for 3 priority request(s): 1 literal:literal:unknown, 1 literal:unknown, 1 unknown" in s1_status
     )
     assert "last request: asked priority, reported unknown" in s1_status
 
-    monkeypatch.setattr(plugin.mod, "_session_id", lambda: "s2")
-    s2_status = plugin.mod._lbfast("status")
+    s2_status = plugin.mod._lbfast("status", session_id="s2")
     assert "reported tier for 2 priority request(s): 1 literal:unknown, 1 unknown" in s2_status
     assert "last request: asked priority, reported unknown" in s2_status
 
@@ -989,8 +968,7 @@ def test_legacy_db_migrates_mixed_case_and_padded_literal_served_tiers(plugin, m
     assert s2_rows == [("s2", "priority", "literal:literal:unknown", 2, 15.0)]
     assert s3_rows == [("s3", "priority", "literal:literal:unknown", 5, 18.0)]
 
-    monkeypatch.setattr(plugin.mod, "_session_id", lambda: "s1")
-    s1_status = plugin.mod._lbfast("status")
+    s1_status = plugin.mod._lbfast("status", session_id="s1")
     assert "reported tier for 2 priority request(s): 2 literal:unknown" in s1_status
     assert "literal:Unknown" not in s1_status
     assert "last request: asked priority, reported literal:unknown" in s1_status
@@ -1004,7 +982,7 @@ def test_legacy_db_migrates_mixed_case_and_padded_literal_served_tiers(plugin, m
     assert s3_summary["last"] == {"requested": "priority", "served": "literal:literal:unknown", "at": 18.0}
 
 
-def test_tier_summary_case_folds_remaining_mixed_case_served_rows(plugin, monkeypatch):
+def test_tier_summary_case_folds_remaining_mixed_case_served_rows(plugin):
     core = plugin.core
     conn = core._db()
     try:
@@ -1035,8 +1013,7 @@ def test_tier_summary_case_folds_remaining_mixed_case_served_rows(plugin, monkey
     assert summary["priority_reported_by_tier"] == {"default": 3, "literal:literal:unknown": 2}
     assert summary["last"] == {"requested": "priority", "served": "literal:literal:unknown", "at": 15.0}
 
-    monkeypatch.setattr(plugin.mod, "_session_id", lambda: "s1")
-    status = plugin.mod._lbfast("status")
+    status = plugin.mod._lbfast("status", session_id="s1")
     assert "reported tier for 5 priority request(s): 3 default, 2 literal:unknown" in status
     assert "literal:Unknown" not in status
 
@@ -1288,22 +1265,20 @@ def test_register_wires_middleware_and_command(plugin):
     assert commands[0][2]["args_hint"] == "on|off|auto|status"
 
 
-def test_lbfast_auto_off_status_and_no_session(plugin, monkeypatch):
-    monkeypatch.setattr(plugin.mod, "_session_id", lambda: "s10")
-    auto_out = plugin.mod._lbfast("auto")
+def test_lbfast_auto_off_status_and_no_session(plugin):
+    auto_out = plugin.mod._lbfast("auto", session_id="s10")
     assert "auto for this session" in auto_out and "subscription quota" in auto_out
     assert plugin.core.get_fast("s10") == "auto"
 
-    off_out = plugin.mod._lbfast("off")
+    off_out = plugin.mod._lbfast("off", session_id="s10")
     assert "off for this session" in off_out and "subscription quota" not in off_out
     assert plugin.core.get_fast("s10") == "off"
 
     plugin.cfg["base_urls"] = []
-    status_out = plugin.mod._lbfast("")
+    status_out = plugin.mod._lbfast("", session_id="s10")
     assert "fast mode: off" in status_out
     assert "No codex-lb base URL configured" in status_out
 
-    monkeypatch.setattr(plugin.mod, "_session_id", lambda: "")
     assert plugin.mod._lbfast("on") == "No active session."
 
 

@@ -5,8 +5,7 @@
 * ``llm_execution`` middleware records the tier the response was actually served at.
 * ``/lbfast on|off|auto|status`` sets the mode for the current session.
 
-Verified on Hermes 0.22.0 in the CLI, tui_gateway, and the turn-isolation compute-host child
-(docs/probes/).
+Historical middleware probes for Hermes 0.22.0 are in docs/probes/.
 """
 
 from __future__ import annotations
@@ -73,15 +72,6 @@ def _on_llm_execution(
     return result
 
 
-def _session_id() -> str:
-    """Return the session bound in the current gateway context, or an empty string."""
-    try:
-        from gateway.session_context import bound_session_env
-    except ImportError:
-        return ""
-    return bound_session_env("HERMES_SESSION_ID")
-
-
 def _tier_word(tier: str) -> str:
     return lbcore.format_served_tier(tier)
 
@@ -110,10 +100,9 @@ def _lbfast(raw_args: str = "", session_id: str | None = None) -> str:
     arg = raw_args.strip().lower() if isinstance(raw_args, str) else None
     if arg not in ("", "status", *lbcore.FAST_MODES):
         return "Usage: /lbfast on|off|auto|status"
+    if not isinstance(session_id, str) or not (session_id := session_id.strip()):
+        return "No active session."
     try:
-        session_id = _session_id() if session_id is None else session_id.strip()
-        if not session_id:
-            return "No active session."
         if arg in ("", "status"):
             return _status_text(session_id)
         lbcore.set_fast(session_id, arg)

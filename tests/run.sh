@@ -23,8 +23,8 @@ tar -C "$HERE" --exclude=__pycache__ -cf - __init__.py lbcore.py plugin.yaml das
 cp "$HERE"/tests/test_*.py "$WORK/tests/"
 if [[ ! -v HERMES_SRC ]]; then
   SRC="$WORK/shim"
-  mkdir -p "$SRC/plugins" "$SRC/gateway" "$SRC/hermes_cli"
-  touch "$SRC/plugins/__init__.py" "$SRC/gateway/__init__.py" "$SRC/hermes_cli/__init__.py"
+  mkdir -p "$SRC/plugins" "$SRC/hermes_cli"
+  touch "$SRC/plugins/__init__.py" "$SRC/hermes_cli/__init__.py"
   cat > "$SRC/hermes_cli/config.py" <<'PY'
 def load_config_readonly():
     return {}
@@ -50,25 +50,6 @@ def plugin_db(name, filename):
     connection.execute("PRAGMA journal_mode=WAL")
     return connection
 PY
-  cat > "$SRC/gateway/session_context.py" <<'PY'
-from contextlib import contextmanager
-from contextvars import ContextVar
-
-_session = ContextVar("HERMES_SESSION_ID", default="")
-
-
-def bound_session_env(name):
-    return _session.get() if name == _session.name else ""
-
-
-@contextmanager
-def scoped_current_session_id(session_id):
-    token = _session.set(session_id)
-    try:
-        yield
-    finally:
-        _session.reset(token)
-PY
   cat > "$SRC/hermes_cli/plugin_command_dispatch.py" <<'PY'
 def invoke_plugin_command(handler, raw_args, *, session_id):
     return handler(raw_args, session_id=session_id)
@@ -77,7 +58,8 @@ fi
 
 cd "$WORK"
 env -i PATH="$PATH" HOME="$WORK/home" PYTHONPATH="$SRC" PYTHONDONTWRITEBYTECODE=1 \
-  HERMES_HOME="$WORK/home/.hermes" CODEX_LB_PLUGIN_DIR="$WORK/plugin" PLUGIN_TEST_REPO="$HERE" \
+  HERMES_HOME="$WORK/home/.hermes" HERMES_MANAGED_DIR="$WORK/managed" \
+  CODEX_LB_PLUGIN_DIR="$WORK/plugin" PLUGIN_TEST_REPO="$HERE" \
   TMPDIR="$WORK/tmp" HERMES_RUNTIME_DIR="$WORK/runtime" TZ=UTC LANG=C.UTF-8 \
   "$PY" -m pytest -q -p no:cacheprovider --rootdir "$WORK" -o testpaths=tests "$@"
 
