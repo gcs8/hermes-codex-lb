@@ -3,8 +3,8 @@
 A [Hermes Agent](https://github.com/NousResearch/hermes-agent) plugin for people who route
 Hermes through a [codex-lb](https://github.com/Soju06/codex-lb) gateway.
 
-**Status: v0.1.1, pre-release.** Tested against Hermes 0.22.0 with Hermes's fake Responses
-server; not yet run against a live codex-lb.
+**Status: v0.1.1, pre-release.** Requires Hermes 0.23.6 or later. Earlier middleware probes
+used Hermes's fake Responses server; live codex-lb acceptance is still pending.
 
 ## What it does
 
@@ -76,10 +76,8 @@ The same settings live in `config.yaml` under `plugins.entries.codex-lb.settings
 
 ## Known limits
 
-- Hermes 0.23.6 or later passes `session_id` directly to `/lbfast`. When the caller
-  omits it, the command checks `gateway.session_context.bound_session_env`, a private
-  fallback that triggers a warning from `hermes plugins validate`. Without an active
-  session, the command returns “No active session.”
+- `/lbfast` uses only the `session_id` passed by Hermes. If it is missing or blank,
+  the command returns “No active session.” without reading or changing session state.
 - The built-in `/fast` and the model picker's Fast toggle don't drive this; use `/lbfast`.
   If you had `agent.service_tier` set, it does nothing on a codex-lb provider anyway.
 - Per-account detail and error breakdowns need a summary endpoint in codex-lb
@@ -90,7 +88,7 @@ The same settings live in `config.yaml` under `plugins.entries.codex-lb.settings
 ```bash
 HERMES_SRC=/path/to/hermes-agent tests/run.sh        # unit + backend route tests
 HERMES_SRC=/path/to/hermes-agent tests/e2e/run.sh    # real Hermes processes, incl. turn isolation
-hermes plugins validate .                             # catalog admission checks
+hermes plugins validate . --install-deps              # catalog admission checks
 ```
 
 `HERMES_SRC` is a Hermes checkout with its test environment built

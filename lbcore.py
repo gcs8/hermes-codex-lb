@@ -163,22 +163,8 @@ def _env_snapshot_matches(snapshot: tuple[tuple[str, str | None], ...]) -> bool:
 
 def _managed_config_stat() -> tuple[str, tuple[int, int, int, int, int] | None] | None:
     """Return ``(managed_path, stat_sig_or_None)`` for the active managed overlay, or ``None`` to bypass cache."""
-    try:
-        from hermes_cli import managed_scope
-
-        managed_dir = managed_scope.get_managed_dir()
-    except ImportError:
-        override = os.environ.get("HERMES_MANAGED_DIR", "").strip()
-        if override:
-            managed_dir = override if os.path.isdir(override) else None
-        elif "PYTEST_CURRENT_TEST" in os.environ:
-            managed_dir = None
-        else:
-            managed_dir = "/etc/hermes" if os.path.isdir("/etc/hermes") else None
-    except Exception:
-        return None
-    if managed_dir is None:
-        return ("", None)
+    # Hermes loads the effective settings; this path only invalidates our file cache.
+    managed_dir = os.environ.get("HERMES_MANAGED_DIR", "").strip() or "/etc/hermes"
     managed_path = os.path.abspath(os.path.join(managed_dir, "config.yaml"))
     try:
         mst = os.stat(managed_path)

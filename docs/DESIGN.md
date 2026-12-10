@@ -16,10 +16,8 @@ way for a user to opt their own gateway in.
 
 ## Surfaces used (Hermes >= 0.23.6)
 
-Hermes passes `session_id` directly to the `/lbfast` command handler. When the caller omits
-it, the handler checks `gateway.session_context.bound_session_env("HERMES_SESSION_ID")`.
-This private fallback triggers a warning from `hermes plugins validate`. If neither source
-supplies an active session, the command returns before reading or writing session state.
+Hermes passes `session_id` directly to the `/lbfast` command handler. If the caller omits
+it or supplies a blank ID, the command returns before reading or writing session state.
 The plugin uses these interfaces without patching Hermes core (catalog rule 9).
 
 | Need | Surface | Notes |
