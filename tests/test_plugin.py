@@ -84,6 +84,28 @@ def test_existing_tier_is_respected(plugin):
     assert plugin.mod._on_llm_request(request=req, base_url=BASE, session_id="s1", api_call_count=1) is None
 
 
+def test_each_subagent_gets_its_own_stable_cache_key(plugin, monkeypatch):
+    def key(session_id, **changes):
+        call = {"request": {**_request(), "prompt_cache_key": "pck_shared"}, "base_url": BASE, "platform": "subagent"}
+        out = plugin.mod._on_llm_request(**{**call, "session_id": session_id, **changes})
+        return out and out["request"]["prompt_cache_key"]
+
+    assert key("child-1") == key("child-1") != key("child-2")
+    assert key("child-2") not in (None, "pck_shared")
+    extra = {"prompt_cache_key": "pck_shared", "other": 1}
+    out = plugin.mod._on_llm_request({**_request(), "extra_body": extra}, BASE, "child-1", platform="subagent")
+    assert out["request"]["extra_body"] == {"prompt_cache_key": key("child-1"), "other": 1}
+    assert extra["prompt_cache_key"] == "pck_shared"
+    for changes in ({"platform": "cli"}, {"base_url": "https://api.openai.com/v1"}, {"request": _request()}):
+        assert key("child-1", **changes) is None
+    plugin.core.set_fast("child-1", "on")
+    request = {**_request(), "prompt_cache_key": "pck_shared"}
+    both = plugin.mod._on_llm_request(request, BASE, "child-1", platform="subagent")["request"]
+    assert both["service_tier"] == "priority" and both["prompt_cache_key"] == key("child-1")
+    monkeypatch.setattr(plugin.core, "settings", lambda: {"base_urls": [BASE], "subagent_cache_keys": "shared"})
+    assert key("child-2") is None
+
+
 def test_fast_state_is_per_session(plugin):
     plugin.core.set_fast("s1", "on")
     assert plugin.mod._on_llm_request(request=_request(), base_url=BASE, session_id="s2", api_call_count=1) is None

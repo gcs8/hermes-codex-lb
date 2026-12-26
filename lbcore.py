@@ -312,6 +312,21 @@ def is_codex_lb_url(url: Any, cfg: Mapping[str, Any] | None = None) -> bool:
     return bool(target) and target in base_urls(cfg)
 
 
+def separate_subagent_keys(cfg: Mapping[str, Any] | None = None) -> bool:
+    return str(_current_settings(cfg).get("subagent_cache_keys") or "separate").strip().lower() != "shared"
+
+
+def subagent_cache_key(shared_key: Any, session_id: Any) -> str | None:
+    """A cache key for one subagent, derived from the one Hermes gives all of its parent's subagents.
+
+    codex-lb keeps a key on one account and one upstream socket. Parallel subagents on one key
+    spill onto other accounts and lose their cache. None when there is nothing to split.
+    """
+    if not (isinstance(shared_key, str) and shared_key and isinstance(session_id, str) and session_id):
+        return None
+    return "pck_" + hashlib.sha256(f"{shared_key}|{session_id}".encode("utf-8", "surrogatepass")).hexdigest()[:24]
+
+
 def default_fast(cfg: Mapping[str, Any] | None = None) -> str:
     value = str(_current_settings(cfg).get("default_fast") or "off").strip().lower()
     return value if value in FAST_MODES else "off"

@@ -24,6 +24,12 @@ config_schema:
     default: "off"
     label: "Default fast mode"
     description: "Fast mode for sessions that haven't used /lbfast. Priority tier uses more subscription quota."
+  subagent_cache_keys:
+    type: str
+    choices: [separate, shared]
+    default: separate
+    label: "Subagent cache keys"
+    description: "separate gives each subagent its own prompt cache key on codex-lb, so parallel subagents don't push each other out of the cache. shared keeps Hermes' default, one key for all subagents of a parent."
   mode:
     type: str
     choices: [read_only, read_write]
