@@ -91,7 +91,11 @@ def test_each_subagent_gets_its_own_stable_cache_key(plugin, monkeypatch):
         return out and out["request"]["prompt_cache_key"]
 
     assert key("child-1") == key("child-1") != key("child-2")
-    assert "pck_shared" not in (key("child-1"), key("child-2"))
+    assert key("child-2") not in (None, "pck_shared")
+    extra = {"prompt_cache_key": "pck_shared", "other": 1}
+    out = plugin.mod._on_llm_request({**_request(), "extra_body": extra}, BASE, "child-1", platform="subagent")
+    assert out["request"]["extra_body"] == {"prompt_cache_key": key("child-1"), "other": 1}
+    assert extra["prompt_cache_key"] == "pck_shared"
     for changes in ({"platform": "cli"}, {"base_url": "https://api.openai.com/v1"}, {"request": _request()}):
         assert key("child-1", **changes) is None
     plugin.core.set_fast("child-1", "on")

@@ -53,9 +53,15 @@ def _on_llm_request(
         if not lbcore.is_codex_lb_url(base_url, cfg):
             return None
         if platform == "subagent" and lbcore.separate_subagent_keys(cfg):
-            key = lbcore.subagent_cache_key(request.get("prompt_cache_key"), session_id)
+            # extra_body wins on the wire, so a key there is the one to replace.
+            extra = request.get("extra_body")
+            in_extra = isinstance(extra, Mapping) and "prompt_cache_key" in extra
+            key = lbcore.subagent_cache_key((extra if in_extra else request).get("prompt_cache_key"), session_id)
             if key:
-                changes["prompt_cache_key"] = key
+                if in_extra:
+                    changes["extra_body"] = {**extra, "prompt_cache_key": key}
+                else:
+                    changes["prompt_cache_key"] = key
                 reasons.append("own cache key for this subagent")
     except Exception:
         log.debug("Could not read the codex-lb settings", exc_info=True)
