@@ -12,6 +12,10 @@ used Hermes's fake Responses server; live codex-lb acceptance is still pending.
   current session. Hermes core only sends that tier to first-party OpenAI endpoints
   (NousResearch/hermes-agent#78097), so this is an explicit opt-in for your own gateway.
   `auto` keeps fast on for the first 60 seconds of each user turn.
+- **Separate cache keys for subagents**: Hermes gives all subagents of one parent the same
+  prompt cache key. codex-lb keeps a key on one account, so parallel subagents spill onto
+  others and lose their cache. The plugin gives each subagent its own key. Subagents that run
+  one after another gain nothing and may re-read the shared start of the prompt.
 - **Requested vs reported tier**: every response from codex-lb is checked for the tier it
   reports, and `/lbfast status` and the desktop page show the counts. The ChatGPT
   subscription backend reports `default` even when a priority request is applied, so a
@@ -35,6 +39,7 @@ Then in Hermes Desktop, **Settings → Plugins → codex-lb**:
 |---|---|
 | codex-lb base URLs | The `/v1` URL(s) your Hermes provider uses for codex-lb, e.g. `http://codex-lb.example:2455/v1`. Middleware matches all listed URLs; `base_urls[0]` is used for management API calls (`/v1/usage`, `/v1/reset-credit`). |
 | Default fast mode | `off` (default), `on` or `auto` for sessions that haven't used `/lbfast`. |
+| Subagent cache keys | `separate` (default) or `shared`. See below. |
 | Access mode | `read_only` (default) or `read_write`. |
 | codex-lb API key | A codex-lb proxy API key, stored as `CODEX_LB_PLUGIN_API_KEY`. |
 
@@ -62,6 +67,8 @@ The same settings live in `config.yaml` under `plugins.entries.codex-lb.settings
 - **Model requests:** adds `service_tier: "priority"` to requests bound for any configured URL in
   `base_urls`, only while fast mode is on for that session. The priority tier uses more of your
   subscription quota.
+- **Cache keys:** replaces `prompt_cache_key` on subagent requests bound for those URLs, unless
+  you set `shared`.
 - **Writes upstream:** redeeming a reset credit (`POST /v1/reset-credit`), only in
   `read_write` mode and only after you confirm in the dialog. Redeems are logged locally.
 - **Local storage:** `plugin-data/codex-lb/state.db` in your Hermes profile: per-session fast

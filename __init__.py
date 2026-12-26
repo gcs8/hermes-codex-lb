@@ -2,6 +2,7 @@
 
 * ``llm_request`` middleware adds ``service_tier: "priority"`` to requests bound for a
   configured codex-lb base URL when the session's fast mode says so.
+* The same middleware gives each subagent its own ``prompt_cache_key`` on those URLs.
 * ``llm_execution`` middleware records the tier the response was actually served at.
 * ``/lbfast on|off|auto|status`` sets the mode for the current session.
 
@@ -21,35 +22,50 @@ log = logging.getLogger(__name__)
 _SOURCE = "codex-lb"
 
 
+def _wants_priority(request: dict[str, Any], session_id: Any, api_call_count: Any, turn_id: Any, cfg: Any) -> bool:
+    try:
+        extra = request.get("extra_body")
+        if request.get("service_tier") or (isinstance(extra, Mapping) and extra.get("service_tier")):
+            return False
+        return lbcore.wants_priority(str(session_id or ""), api_call_count, turn_id=turn_id, cfg=cfg)
+    except Exception:
+        log.debug("Could not determine the requested tier", exc_info=True)
+        return False
+
+
 def _on_llm_request(
     request: Any = None,
     base_url: Any = None,
     session_id: Any = None,
     api_call_count: Any = None,
     turn_id: Any = None,
+    platform: Any = None,
     **_: Any,
 ) -> Any:
     if not isinstance(request, dict):
         return None
+    changes: dict[str, Any] = {}
+    reasons = []
     try:
-        extra = request.get("extra_body")
-        if request.get("service_tier") or (isinstance(extra, Mapping) and extra.get("service_tier")):
-            return None
         if not lbcore._norm_url(base_url):
             return None
         cfg = lbcore.settings()
         if not lbcore.is_codex_lb_url(base_url, cfg):
             return None
-        if not lbcore.wants_priority(str(session_id or ""), api_call_count, turn_id=turn_id, cfg=cfg):
-            return None
+        if platform == "subagent" and lbcore.separate_subagent_keys(cfg):
+            key = lbcore.subagent_cache_key(request.get("prompt_cache_key"), session_id)
+            if key:
+                changes["prompt_cache_key"] = key
+                reasons.append("own cache key for this subagent")
     except Exception:
-        log.debug("Could not determine the requested tier", exc_info=True)
+        log.debug("Could not read the codex-lb settings", exc_info=True)
         return None
-    return {
-        "request": {**request, "service_tier": lbcore.PRIORITY},
-        "source": _SOURCE,
-        "reason": "fast mode on for this session",
-    }
+    if _wants_priority(request, session_id, api_call_count, turn_id, cfg):
+        changes["service_tier"] = lbcore.PRIORITY
+        reasons.append("fast mode on for this session")
+    if not changes:
+        return None
+    return {"request": {**request, **changes}, "source": _SOURCE, "reason": "; ".join(reasons)}
 
 
 def _on_llm_execution(
