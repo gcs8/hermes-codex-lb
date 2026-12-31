@@ -12,6 +12,7 @@ provides_tools: []
 provides_hooks: []
 provides_middleware: [llm_request, llm_execution]
 provides_commands: [lbfast]
+provides_model_providers: [codex-lb-native]
 config_schema:
   base_urls:
     type: list

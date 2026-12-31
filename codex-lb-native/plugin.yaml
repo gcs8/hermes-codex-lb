@@ -1,0 +1,6 @@
+name: codex-lb-native
+kind: model-provider
+version: 0.1.1
+description: "Opt-in codex-lb inference provider over the Responses API."
+author: gcs8
+optional_env: [CODEX_LB_NATIVE_BASE_URL]

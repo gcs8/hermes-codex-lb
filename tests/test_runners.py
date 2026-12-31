@@ -18,7 +18,7 @@ def test_unit_runner_selects_one_file(tmp_path, standalone):
     repo = tmp_path / "repo"
     tests = repo / "tests"
     tests.mkdir(parents=True)
-    for name in ("__init__.py", "lbcore.py", "plugin.yaml", "desktop", "dashboard"):
+    for name in ("__init__.py", "lbcore.py", "plugin.yaml", "codex-lb-native", "desktop", "dashboard"):
         source = REPO / name
         if source.is_dir():
             shutil.copytree(source, repo / name)

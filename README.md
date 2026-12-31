@@ -55,15 +55,65 @@ no such permission yet.
 
 The same settings live in `config.yaml` under `plugins.entries.codex-lb.settings`.
 
+## Optional: the `codex-lb-native` provider
+
+Tested only on Hermes 1.1.2. On Hermes 1.0.8 and 0.23.6 the plugin loaded without it.
+
+The plugin also registers `codex-lb-native`, a provider that sends model requests to your
+gateway over the Responses API. It knows that `gpt-6.3-astra` has a 900,000-token context,
+tools and native image input. The only supported use is selecting it for a session.
+
+1. In your Hermes profile's `.env`, set a codex-lb key that has inference access, and the URL.
+   Then restart Hermes.
+
+   ```bash
+   CODEX_LB_NATIVE_API_KEY=...
+   CODEX_LB_NATIVE_BASE_URL=http://codex-lb.example:2455/v1
+   ```
+
+2. Put the same URL in the plugin's **codex-lb base URLs** if you want `/lbfast`, separate cache
+   keys and tier counts on this route.
+3. In a session, run `/model gpt-6.3-astra --provider codex-lb-native --session`.
+
+**Switch back before removing the plugin or its settings.** In every session you plan to
+resume, run `/model <previous-model> --provider <previous-provider> --session`. Confirm the
+provider and try a harmless prompt before removing the two variables. If you can't verify a
+session, leave it closed and start a new one. In a Hermes 1.1.2 test, removing the plugin first
+silently sent the resumed conversation through another provider on the same URL, using that
+provider's key.
+
+**Don't make it your default.** If `model.provider` is `codex-lb-native` and `model.base_url` is
+also the URL of an entry under `providers:`, Hermes sends that entry's key instead of
+`CODEX_LB_NATIVE_API_KEY`. The plugin can't prevent this. `hermes model` and `/model --global`
+can save that combination. If it's already your default:
+
+1. Run `hermes model` and pick your previous provider and model.
+2. In `config.yaml`, check that `model.provider` is that provider and that `model.base_url` is its
+   URL or absent.
+3. Start a new session and select `codex-lb-native` with `--session` as above.
+
+Other limits:
+
+- **No URL set:** Hermes reports missing credentials before sending a model request. If a key is passed directly,
+  for example with `--api-key`, Hermes skips that check and tries
+  `https://set-codex-lb-native-base-url.invalid/v1`. That name is reserved and shouldn't resolve, but
+  your DNS server or proxy sees it, and a proxy or DNS server that answers for it could receive the
+  connection.
+- **Name:** don't call an entry under `providers:` `codex-lb-native`. Hermes would use that entry.
+- **Context:** 900,000 is what Hermes plans for. Your gateway and account must allow it.
+
 ## What it does on your machine (disclosure)
 
-- **Network:** HTTP requests to `base_urls[0]` (the first configured codex-lb base URL) for
-  `/v1/usage` and `/v1/reset-credit`, with the API key you set, and no other endpoints.
+- **Network, plugin page:** HTTP requests to `base_urls[0]` (the first configured codex-lb base
+  URL) for `/v1/usage` and `/v1/reset-credit`, with the plugin's API key.
   Management requests honor standard environment proxy variables (`HTTP_PROXY`, `HTTPS_PROXY`,
   `NO_PROXY`). Plain `http://` base URLs routed through a configured proxy send the request
   (including the `Authorization: Bearer` header) to that proxy; `https://` base URLs tunnel
   end-to-end via HTTP `CONNECT` through an HTTP proxy; an `https://` proxy to an `https://`
   base URL is rejected. Set `NO_PROXY` (or unset proxy vars) to bypass proxies.
+- **Network, `codex-lb-native`:** when you select it, Hermes sends your conversation, including
+  images and tool results, to `CODEX_LB_NATIVE_BASE_URL` with `CODEX_LB_NATIVE_API_KEY`. Once both
+  are set, Hermes may also request that URL's `/models` list, for example in the model picker.
 - **Model requests:** adds `service_tier: "priority"` to requests bound for any configured URL in
   `base_urls`, only while fast mode is on for that session. The priority tier uses more of your
   subscription quota.

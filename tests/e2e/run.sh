@@ -39,7 +39,7 @@ trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 mkdir -p "$PLUGIN"
-cp -r "$HERE"/__init__.py "$HERE"/lbcore.py "$HERE"/plugin.yaml "$HERE"/dashboard "$HERE"/desktop "$PLUGIN/"
+cp -r "$HERE"/__init__.py "$HERE"/lbcore.py "$HERE"/plugin.yaml "$HERE"/codex-lb-native "$HERE"/dashboard "$HERE"/desktop "$PLUGIN/"
 cp "$HERE/tests/e2e/test_zz_codexlb_plugin_e2e.py" "$TEST"
 cd "$SRC"
 unset CODEX_LB_PLUGIN_API_KEY HERMES_SESSION_ID

@@ -18,7 +18,7 @@ WORK="$(mktemp -d)"
 WORK="$(cd -- "$WORK" && pwd -P)"
 trap 'rm -rf "$WORK"' EXIT
 mkdir -p "$WORK/plugin" "$WORK/tests" "$WORK/home/.hermes" "$WORK/tmp" "$WORK/runtime"
-tar -C "$HERE" --exclude=__pycache__ -cf - __init__.py lbcore.py plugin.yaml dashboard desktop |
+tar -C "$HERE" --exclude=__pycache__ -cf - __init__.py lbcore.py plugin.yaml codex-lb-native dashboard desktop |
   tar -C "$WORK/plugin" -xf -
 cp "$HERE"/tests/test_*.py "$WORK/tests/"
 if [[ ! -v HERMES_SRC ]]; then
