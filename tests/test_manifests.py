@@ -22,3 +22,7 @@ def test_plugin_and_dashboard_manifests_agree():
     assert dashboard["tab"]["path"] == "/" + plugin["name"]
     assert isinstance(dashboard["tab"]["hidden"], bool)
     assert (root / "dashboard" / dashboard["api"]).is_file()
+    # Hermes rejects the whole plugin, middleware included, if a listed provider package is missing.
+    for name in plugin["provides_model_providers"]:
+        assert (root / name / "__init__.py").is_file()
+        assert yaml.safe_load((root / name / "plugin.yaml").read_text())["kind"] == "model-provider"
