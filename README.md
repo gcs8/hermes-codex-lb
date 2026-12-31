@@ -68,8 +68,11 @@ tools and native image input. The only supported use is selecting it for a sessi
 
    ```bash
    CODEX_LB_NATIVE_API_KEY=...
-   CODEX_LB_NATIVE_BASE_URL=http://codex-lb.example:2455/v1
+   CODEX_LB_NATIVE_BASE_URL=https://codex-lb.example/v1
    ```
+
+   Use HTTPS when the gateway supports it. Plain HTTP sends the inference key, conversation,
+   images and tool results unencrypted to the gateway and any proxy on the path.
 
 2. Put the same URL in the plugin's **codex-lb base URLs** if you want `/lbfast`, separate cache
    keys and tier counts on this route.
