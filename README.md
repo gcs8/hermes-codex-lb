@@ -121,13 +121,14 @@ compression:
 
 - **One at a time.** Fast and 900K can't both be on.
 - **Fast** asks for the priority tier on the conversation and its subagents, not on titles, compaction
-  summaries or image descriptions. It wins over `/lbfast off` and `auto`; After a switch,
+  summaries or image descriptions. It wins over `/lbfast off` and `auto`. After a switch,
   `/lbfast status` may show the old state until your next message.
 - **900K** only changes when Hermes compacts. Without the second threshold line it compacts like the base model.
 - **Switching** changes the model name in the system prompt, so the cached prefix isn't reused until you
   switch back. Turning Fast on or off also leaves out encrypted reasoning made under the other id.
-- **Known gap:** the final summary Hermes asks for at its step limit skips the plugin and sends
-  `gpt-6.3-astra-fast`. Your gateway must accept that name, or the summary fails.
+- **Your gateway must accept `gpt-6.3-astra-fast`.** The final summary Hermes asks for at its step limit
+  skips the plugin and sends that name. codex-lb needs
+  [gcs8/codex-lb#117](https://github.com/gcs8/codex-lb/pull/117) for this, or that summary fails.
 
 ### Optional: leave out images from earlier turns
 
