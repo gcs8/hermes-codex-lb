@@ -60,6 +60,11 @@ def _pool_windows(reply: Any) -> tuple[UsageWindow, ...]:
         return ()
     return tuple(UsageWindow(label=label, used_percent=100.0 - value) for label, value in left)
 
+MODEL = "gpt-6.3-astra"
+# Not real models: Hermes Desktop folds these ids into MODEL's row as its Fast and 900K switches.
+# There is no "-900k-fast": Desktop has no switch for it, so the two can't be on together.
+FAST, LARGE = f"{MODEL}-fast", f"{MODEL}-900k"
+
 
 def native(services: ModelServices) -> ProviderProfile:
     class Native(ProviderProfile):
@@ -99,6 +104,23 @@ def native(services: ModelServices) -> ProviderProfile:
             return AccountUsage(provider=self.name, title=_POOL_TITLE, fetched_at=time.time(), windows=windows,
                                 unavailable_reason=reason)
 
+        def get_model_context_length(self, model: str) -> int | None:
+            # Hermes doesn't read model_capabilities for this. MODEL keeps the window it already had.
+            return 900_000 if model in (FAST, LARGE) else None
+
+        def build_api_kwargs_extras(
+            self, *, reasoning_config: dict[str, Any] | None = None, **context: Any
+        ) -> tuple[dict[str, Any], dict[str, Any]]:
+            # Titles, compaction summaries and image descriptions skip the plugin's middleware, and Hermes
+            # doesn't always strip "-900k" there, so the real id goes in here. Overriding this
+            # hook turns off Hermes' own reasoning field: add it back.
+            reasoning = {}
+            if reasoning_config:
+                on = reasoning_config.get("enabled") is not False
+                effort = {"effort": reasoning_config.get("effort") or "medium"} if on else {}
+                reasoning = {"reasoning": {"enabled": on, **effort}}
+            return reasoning, {"model": MODEL} if context.get("model") in (FAST, LARGE) else {}
+
     return Native(
         name="codex-lb-native",
         display_name="codex-lb (native)",
@@ -108,15 +130,16 @@ def native(services: ModelServices) -> ProviderProfile:
         base_url=NO_URL,
         # A key in the environment must not make this the automatic or auxiliary provider.
         ambient_credentials=True,
-        fallback_models=("gpt-6.3-astra",),
+        fallback_models=(MODEL, FAST, LARGE),
         # Exact ids only: other models keep Hermes' own metadata.
         model_capabilities={
-            "gpt-6.3-astra": {
+            model: {
                 "context_window": 900_000,
                 "supports_tools": True,
                 "supports_vision": True,
                 "supports_reasoning": True,
             }
+            for model in (MODEL, FAST, LARGE)
         },
     )
 

@@ -24,6 +24,7 @@ import math
 import os
 import re
 import socket
+import sqlite3
 import ssl
 import sys
 import threading
@@ -31,7 +32,8 @@ import time
 import urllib.parse
 import urllib.request
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
+from pathlib import Path
 from typing import Any, Literal
 
 log = logging.getLogger(__name__)
@@ -663,6 +665,31 @@ def get_fast(session_id: str, cfg: Mapping[str, Any] | None = None) -> str:
 
 
 _DEFAULT_GET_FAST = get_fast
+
+# Ids only Hermes knows, listed by codex-lb-native so the model picker shows a Fast switch.
+# Hermes turns ``-900k`` back into the real id itself, on every request.
+NATIVE_FAST_MODELS = {"gpt-6.3-astra-fast": "gpt-6.3-astra"}
+
+
+def native_fast_base(provider: Any, model: Any) -> str | None:
+    """The real model behind a codex-lb-native ``-fast`` id, or None for anything else."""
+    return NATIVE_FAST_MODELS.get(model) if provider == NATIVE_PROVIDER and isinstance(model, str) else None
+
+
+def picker_fast(session_id: str) -> bool | None:
+    """Whether the model picker's Fast switch is on, from the model Hermes saved for this session.
+
+    None if Hermes hasn't saved it: a new session has no row before its first message.
+    """
+    try:
+        from hermes_constants import get_hermes_home
+
+        uri = (Path(get_hermes_home()) / "state.db").resolve().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=1)) as conn:
+            row = conn.execute("SELECT billing_provider, model FROM sessions WHERE id = ?", (session_id,)).fetchone()
+    except Exception:  # no saved sessions yet, or a Hermes that stores them differently
+        return None
+    return None if row is None else native_fast_base(*row) is not None
 
 
 def set_fast(session_id: str, value: str) -> None:
