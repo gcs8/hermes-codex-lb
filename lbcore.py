@@ -73,11 +73,28 @@ _ADDED_BEFORE_RE = re.compile(
     r"|System: The active model for this chat has changed to [^\n]*? what model/provider is active\.\]))*\s*"
 )
 _KEEP_IMAGES_RE = re.compile(r"\[keep-images\](?:\s|\Z)")
-_CORRECTION = "[Context from the interrupted assistant response]"
-# Other user-role text Hermes writes itself that can be the last user message on a turn's first call.
-_HERMES_TEXT_RE = re.compile(
-    r"\[(?:OUT-OF-BAND USER MESSAGE|ASYNC DELEGATION|System(?: note)?:|Background process "
-    r"|IMPORTANT: (?:Background process |Shell hook wake|\d+ background ))"
+# Background notices Hermes writes as user messages to start a turn by itself.
+_NOTICE_RE = re.compile(
+    r"\[(?:ASYNC DELEGATION|Background process |kanban\] "
+    r"|IMPORTANT: (?:Background process |Shell hook wake|\d+ background "
+    r"|Watch patterns disabled |Watch-pattern ))"
+)
+# Mid-turn steers, corrections, nudges and recovery notes Hermes writes as user messages.
+_MID_TURN_USER_RE = re.compile(
+    r"(?:\[(?:OUT-OF-BAND USER MESSAGE|System(?: note)?:|Context from the interrupted assistant response\])"
+    r"|Your previous turn indicated a tool call but none was included\."
+    r"|You just executed tool calls but returned an empty response\.)"
+)
+_COMPACTION_USER_RE = re.compile(
+    r"(?:\[(?:CONTEXT COMPACTION|CONTEXT SUMMARY\]:|PRIOR CONTEXT)"
+    r"|Continue from the compressed conversation context above\.)"
+)
+# Assistant text Hermes writes itself when a turn was stopped, failed or compacted: not an answer.
+_NOT_AN_ANSWER_RE = re.compile(
+    r"\[(?:interrupt: no assistant output|response interrupted\]|This response was interrupted"
+    r"|the reply degenerated|CONTEXT COMPACTION|CONTEXT SUMMARY\]:|PRIOR CONTEXT)"
+    r"|Operation interrupted|Your request was not processed\.|This turn did not complete\."
+    r"|An earlier request in this chat was interrupted|An automated delivery was interrupted"
 )
 _TURN_STARTS_MAX = 256
 _turn_starts_lock = threading.Lock()
@@ -381,6 +398,43 @@ def _start_digest(items: list[dict[str, Any]], text: str) -> int:
     return hash((text, *images))
 
 
+def _answered(items: list[dict[str, Any]]) -> bool:
+    """Whether ``items`` ends with a finished reply. A pending tool call or a steer would come after it."""
+    last = items[-1] if items else {}
+    if last.get("role") != "assistant" or last.get("status") not in (None, "completed"):
+        return False
+    if last.get("phase") not in (None, "", "final_answer", "final"):
+        return False
+    content = last.get("content")
+    parts = content if isinstance(content, list) else [{"text": content}]
+    text = "".join(p["text"] for p in parts if isinstance(p, Mapping) and isinstance(p.get("text"), str)).strip()
+    return bool(text) and _NOT_AN_ANSWER_RE.match(text) is None
+
+
+def _find_turn_start(items: list[dict[str, Any]]) -> tuple[int, int, int, bool] | None:
+    """Locate the boundary message for a turn's first API call, or None when the boundary is unclear."""
+    notices: list[tuple[int, str]] = []
+    for index in range(len(items) - 1, -1, -1):
+        if items[index].get("type") == "compaction":
+            return None
+        text, attached = _user_message(items[index]) or ("", False)
+        if not text and not attached or _MID_TURN_USER_RE.match(text):
+            continue
+        if not attached and _COMPACTION_USER_RE.match(text):
+            return None
+        if attached or not _NOTICE_RE.match(text):
+            break
+        notices.append((index, text))
+    else:
+        return None
+    keep = _KEEP_IMAGES_RE.match(text) is not None
+    # Step forward so consecutive notices keep the same prefix even if a later notice stalls.
+    for notice, notice_text in () if keep else reversed(notices):
+        if _answered(items[index + 1 : notice]):
+            index, text = notice, notice_text
+    return index, len(text), _start_digest(items[: index + 1], text), keep
+
+
 def _turn_start(items: list[dict[str, Any]], api_call_count: int, key: tuple[str, Any]) -> tuple[int, bool] | None:
     """Index of the user message that began the turn and whether it asked for [keep-images], or None if unknown.
 
@@ -394,18 +448,8 @@ def _turn_start(items: list[dict[str, Any]], api_call_count: int, key: tuple[str
         if start is None:
             if api_call_count != 1:
                 return None
-            own_turn = True
-            for index in range(len(items) - 1, -1, -1):
-                if (message := _user_message(items[index])) is None:
-                    continue
-                text, attached = message
-                if _HERMES_TEXT_RE.match(text):
-                    own_turn = False  # Hermes began this turn: the user's last [keep-images] is over
-                elif (text or attached) and not text.startswith(_CORRECTION):
-                    keep = own_turn and _KEEP_IMAGES_RE.match(text) is not None
-                    start = (index, len(text), _start_digest(items[: index + 1], text), keep)
-                    break
-            else:
+            start = _find_turn_start(items)
+            if start is None:
                 return None
         _turn_starts[key] = start
         _turn_starts.move_to_end(key)

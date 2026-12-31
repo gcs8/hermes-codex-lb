@@ -234,12 +234,240 @@ def test_messages_hermes_adds_do_not_move_the_turn_start(plugin, call, added):
     assert _sent_images(plugin, [*items, *added], call=call) == [8]
 
 
-def test_a_turn_hermes_starts_keeps_the_users_last_images_but_not_the_marker(plugin):
+def test_keep_images_covers_following_notice_turns(plugin):
     items = [*_image_history(), _user("[keep-images] second", PNG)]
     assert _sent_images(plugin, items) == [1, 4, 6]
-    items += [{"role": "assistant", "content": "started"}, _user("[IMPORTANT: Background process p1 exited]")]
-    assert _sent_images(plugin, items, turn_id="t2") == [6]
-    assert _sent_images(plugin, [*items, *_tool_round("call_2")], call=2, turn_id="t2") == [6]
+    notice_1 = [*items, {"role": "assistant", "content": "started"}, _user("[IMPORTANT: Background process p1 exited]")]
+    assert _sent_images(plugin, notice_1, turn_id="t2") == [1, 4, 6]
+    assert _sent_images(plugin, [*notice_1, *_tool_round("call_2")], call=2, turn_id="t2") == [1, 4, 6]
+    notice_2 = [*notice_1, {"role": "assistant", "content": "checked"}, _user("[ASYNC DELEGATION COMPLETE — d1]")]
+    assert _sent_images(plugin, notice_2, turn_id="t3") == [1, 4, 6]
+    after_user = [*notice_2, {"role": "assistant", "content": "done"}, _user("thanks")]
+    assert _sent_images(plugin, after_user, turn_id="t4") == []
+    # [keep-images] without its own attachment still keeps earlier images across following notices.
+    no_attach = [
+        *_image_history(),
+        _user("[keep-images] watch the build"),
+        {"role": "assistant", "content": "started"},
+        _user("[IMPORTANT: Background process p2 exited]"),
+    ]
+    assert _sent_images(plugin, no_attach, turn_id="t5") == [1, 4]
+
+
+@pytest.mark.parametrize(
+    "notice",
+    [
+        "[IMPORTANT: Background process p1 completed normally (exit code 0).\nOutput:\nok]",
+        '[IMPORTANT: Background process p1 matched watch pattern "READY".\nMatched output:\nREADY]',
+        "[IMPORTANT: 2 background processes completed. Treat these results as one batch]",
+        "[IMPORTANT: 3 background process results arrived while this session was busy.]",
+        "[IMPORTANT: 2 background subagent delegations completed for this session.]",
+        "[IMPORTANT: Shell hook wake. Output abc123. The async_rewake hook exited 2.]",
+        "[IMPORTANT: Watch patterns disabled for process p1 — reached cap.]",
+        "[IMPORTANT: Watch-pattern overflow: >10 notifications in 60s.]",
+        "[IMPORTANT: Watch-pattern notifications resumed. 2 match event(s) were suppressed.]",
+        "[Background process p1 heartbeat #1 — still running after 30s]",
+        "[ASYNC DELEGATION COMPLETE — d1]",
+        "[ASYNC DELEGATION BATCH COMPLETE — d1]",
+        "[ASYNC DELEGATION TASK FAILED — d1, task 1/2]",
+        "[kanban] Task t-1 completed.\nTitle: build",
+        "[kanban] 任务 t-1 已完成。",
+    ],
+)
+def test_notice_after_completed_answer_omits_answered_images(plugin, notice):
+    items = [_user("check this", PNG), *_tool_round("call_1", PNG)]
+    assert _sent_images(plugin, items[:1], turn_id="t1") == [0]
+    assert _sent_images(plugin, items, call=2, turn_id="t1") == [0, 3]
+    assert _sent_images(plugin, [*items, _user(notice)], turn_id="t1_early") == [0, 3]
+    final_reply = {
+        "type": "message",
+        "role": "assistant",
+        "status": "completed",
+        "phase": "final_answer",
+        "content": [{"type": "output_text", "text": "Started the background job."}],
+    }
+    after = [*items, final_reply, _user(notice)]
+    assert _sent_images(plugin, after, turn_id="t2") == []
+    # Default history retention stays untouched.
+    plugin.cfg["image_retention"] = "history"
+    assert _image_call(plugin, after, turn_id="t3") is None
+
+
+def test_consecutive_notice_turns_keep_a_stable_prefix_and_keep_own_tool_images(plugin):
+    base = [_user("look", PNG), {"role": "assistant", "content": "started two jobs"}]
+    n1 = [*base, _user("[IMPORTANT: Background process p1 exited]")]
+    out_n1_c1 = _image_call(plugin, n1, turn_id="t2")["request"]["input"]
+    assert _images(out_n1_c1) == []
+    # A tool image read during the notice turn stays for that turn, and the prefix before it does not change.
+    n1_tool = [*n1, *_tool_round("call_2", PNG)]
+    out_n1_c2 = _image_call(plugin, n1_tool, call=2, turn_id="t2")["request"]["input"]
+    assert _images(out_n1_c2) == [5]
+    assert out_n1_c2[: len(out_n1_c1)] == out_n1_c1
+
+    # Once the notice turn answers, the next notice omits that tool image too, and later notices share the prefix.
+    n2 = [*n1_tool, {"role": "assistant", "content": "job 1 ok"}, _user("[IMPORTANT: Background process p2 exited]")]
+    out_n2 = _image_call(plugin, n2, turn_id="t3")["request"]["input"]
+    assert _images(out_n2) == []
+    n3 = [*n2, {"role": "assistant", "content": "job 2 ok"}, _user("[ASYNC DELEGATION COMPLETE — d1]")]
+    out_n3 = _image_call(plugin, n3, turn_id="t4")["request"]["input"]
+    assert _images(out_n3) == []
+    assert out_n3[: len(out_n2)] == out_n2
+
+    # If a notice turn is interrupted before the next notice, the earlier answered image stays omitted.
+    incomplete = {
+        "type": "message",
+        "role": "assistant",
+        "status": "incomplete",
+        "content": [{"type": "output_text", "text": "half"}],
+    }
+    interrupted_n2 = [*n2, *_tool_round("call_3", PNG), incomplete, _user("[IMPORTANT: Background process p3 exited]")]
+    out_n4 = _image_call(plugin, interrupted_n2, turn_id="t5")["request"]["input"]
+    assert _images(out_n4) == [10]
+    assert out_n4[: len(out_n2)] == out_n2
+
+
+def test_mid_turn_steer_and_correction_keep_images_until_answered(plugin):
+    notice = _user("[IMPORTANT: Background process p1 exited]")
+    steer = _user("[OUT-OF-BAND USER MESSAGE — direct message]\nfocus on the left side")
+    correction = _user("[Context from the interrupted assistant response]\n\nuse blue")
+    auto_continue = _user("[System note: Your previous turn was interrupted mid-run]")
+
+    for i, suffix in enumerate(
+        (
+            [*_tool_round("call_1"), steer],
+            [{"role": "assistant", "content": "working"}, steer],
+            [{"role": "assistant", "content": "partial"}, correction],
+            [{"role": "assistant", "content": "partial"}, auto_continue],
+        )
+    ):
+        items = [_user("look", PNG), *suffix]
+        assert _sent_images(plugin, items, turn_id=f"t_mid_{i}") == [0]
+        assert _sent_images(plugin, [*items, notice], turn_id=f"t_early_{i}") == [0]
+        answered = [*items, {"role": "assistant", "content": "done"}, notice]
+        assert _sent_images(plugin, answered, turn_id=f"t_done_{i}") == []
+
+
+def _assistant_msg(text, **extra):
+    return {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": text}], **extra}
+
+
+@pytest.mark.parametrize(
+    "between",
+    [
+        [],
+        [{"type": "function_call", "call_id": "call_1", "name": "bash", "arguments": "{}"}],
+        [
+            {"role": "assistant", "content": "running"},
+            {"type": "function_call", "call_id": "call_1", "name": "bash", "arguments": "{}"},
+        ],
+        _tool_round("call_1"),
+        [_assistant_msg("half", status="incomplete")],
+        [_assistant_msg("half", status="in_progress")],
+        [_assistant_msg("Let me inspect this.", status="completed", phase="commentary")],
+        [{"type": "reasoning", "encrypted_content": "opaque", "summary": []}],
+        [
+            {"type": "reasoning", "encrypted_content": "opaque", "summary": []},
+            {"type": "message", "role": "assistant", "content": " "},
+        ],
+        [{"type": "message", "role": "assistant", "content": "[interrupt: no assistant output for this turn]"}],
+        [{"type": "message", "role": "assistant", "content": "[response interrupted]"}],
+        [{"type": "message", "role": "assistant", "content": "Operation interrupted."}],
+        [
+            {
+                "type": "message",
+                "role": "assistant",
+                "content": "Operation interrupted: waiting for model response (4.2s elapsed).",
+            }
+        ],
+        [
+            {
+                "type": "message",
+                "role": "assistant",
+                "content": "[the reply degenerated into a repetition loop and was interrupted]",
+            }
+        ],
+        [
+            {"role": "assistant", "content": "step 1"},
+            {"type": "reasoning", "encrypted_content": "opaque", "summary": []},
+        ],
+    ],
+    ids=[
+        "no-reply-yet",
+        "pending-tool",
+        "text-then-pending-tool",
+        "tool-output-no-final",
+        "status-incomplete",
+        "status-in-progress",
+        "commentary-only",
+        "reasoning-only",
+        "reasoning-space-follower",
+        "interrupt-placeholder",
+        "legacy-interrupt-placeholder",
+        "operation-interrupted",
+        "operation-interrupted-waiting",
+        "repetition-interrupted",
+        "trailing-reasoning",
+    ],
+)
+def test_uncompleted_and_interrupted_answers_keep_images_before_notice(plugin, between):
+    notice = _user("[IMPORTANT: Background process p1 exited]")
+    unfinished = [*_image_history(), _user("second", PNG), *between, notice]
+    assert _sent_images(plugin, unfinished, turn_id="t_unfinished") == [6]
+    # Once a completed final answer lands, a later notice omits that turn's image too.
+    completed = [*_image_history(), _user("second", PNG), {"role": "assistant", "content": "done"}, notice]
+    assert _sent_images(plugin, completed, turn_id="t_completed") == []
+
+
+@pytest.mark.parametrize(
+    "unclear",
+    [
+        [
+            *_image_history(),
+            _user("second", PNG),
+            {"type": "compaction", "encrypted_content": "opaque"},
+            _user("[IMPORTANT: Background process p1 exited]"),
+        ],
+        [
+            *_image_history(),
+            _user("[CONTEXT COMPACTION — REFERENCE ONLY] summary"),
+            {"role": "assistant", "content": "ok"},
+            _user("[IMPORTANT: Background process p1 exited]"),
+        ],
+    ],
+    ids=["native-compaction", "summary-compaction"],
+)
+def test_unclear_notice_boundaries_send_complete_request(plugin, unclear):
+    assert _image_call(plugin, unclear, turn_id="t_unclear") is None
+    notice = _user("[IMPORTANT: Background process p1 exited]")
+    clear = [*_image_history(), _user("second", PNG), {"role": "assistant", "content": "done"}, notice]
+    assert _sent_images(plugin, clear, turn_id="t_clear") == []
+
+
+@pytest.mark.parametrize(
+    "closing",
+    [
+        "Your request was not processed. Send it again if you still want me to carry it out.",
+        "This turn did not complete. Some actions may already have run; verify their effects before retrying.",
+        "An earlier request in this chat was interrupted before Hermes finished it.",
+        "Operation interrupted: retrying API call after error (retry 1/3).",
+        "Operation interrupted during retry (timeout, attempt 2/3).",
+    ],
+)
+def test_failed_turn_text_from_hermes_is_not_an_answer(plugin, closing):
+    """Hermes closes a failed turn with its own assistant text; the model never saw the image."""
+    notice = _user("[IMPORTANT: Background process p1 exited]")
+    history = _image_history()
+    items = [*history, _user("second", PNG), *_tool_round("call_1"), _assistant_msg(closing), notice]
+    assert _sent_images(plugin, items, turn_id="t_failed") == [len(history)]
+    assert _sent_images(plugin, [*items, _assistant_msg("done"), notice], turn_id="t_answered") == []
+
+
+def test_rewritten_history_during_notice_turn_sends_complete_request(plugin):
+    notice = _user("[IMPORTANT: Background process p1 exited]")
+    items = [*_image_history(), _user("second", PNG), {"role": "assistant", "content": "started"}, notice]
+    assert _sent_images(plugin, items, turn_id="t2") == []
+    rewritten = [_user("summary", PNG), *items[-2:], *_tool_round("call_2")]
+    assert _image_call(plugin, rewritten, call=2, turn_id="t2") is None
 
 
 GATEWAY_SWITCH = "[Note: model was just switched from a to b via lb. Adjust your self-identification accordingly.]"
