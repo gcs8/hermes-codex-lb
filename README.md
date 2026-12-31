@@ -108,8 +108,8 @@ the provider supports it. It doesn't guarantee a cache hit or lower latency.
 - **Left out:** images from earlier messages and tool results. A short note takes each one's place. It
   tells the model to open your local attachment again with `vision_analyze`, or to ask you for it.
 - **Not touched:** your saved chat, your files, other providers (even on the same URL), and any
-  request where the plugin can't be sure when your turn began. That includes the rest of a turn after
-  Hermes compacts the chat or the plugin restarts.
+  request where the plugin can't be sure when your turn began. That usually includes the rest of a turn
+  after Hermes compacts the chat, changes or drops an earlier image, or after the plugin restarts.
 
 **To send every image again for one turn,** start your message with `[keep-images]`, followed by a
 space or a new line. It covers that message and the tool calls it leads to, not the next message or a

@@ -304,6 +304,18 @@ def test_history_rewritten_during_a_turn_is_sent_unchanged(plugin):
     assert _sent_images(plugin, [*_image_history(), {"role": "user", "content": [PNG]}], turn_id="t2") == [6]
     other = {"role": "user", "content": [{**PNG, "image_url": "data:image/png;base64,BBBB"}, PNG]}
     assert _sent_images(plugin, [*_image_history(), other], call=2, turn_id="t2") == [1, 4, 6]
+    # The history moved up and a later message sits where the user's was, starting with the same words.
+    done, later = {"role": "assistant", "content": "done"}, _user("look at the next column")
+    assert _sent_images(plugin, [_user("old", PNG), done, _user("look", PNG)], turn_id="t3") == [2]
+    assert _sent_images(plugin, [_user("look", PNG), done, later], call=2, turn_id="t3") == [0]
+    assert _sent_images(plugin, [*_image_history(), _user("look")], turn_id="t4") == []
+    moved = [_user("look"), *_tool_round("call_2", PNG), done, done, later]
+    assert _sent_images(plugin, moved, call=2, turn_id="t4") == [3]
+    # Reopening the same file can put identical pixels at the old position under a new tool call.
+    first = [_user("old"), *_tool_round("call_1", PNG), done, done, _user("look")]
+    assert _sent_images(plugin, first, turn_id="t5") == []
+    assert _sent_images(plugin, [*first, *_tool_round("call_2", PNG)], call=2, turn_id="t5") == [9]
+    assert _sent_images(plugin, moved, call=3, turn_id="t5") == [3]
 
 
 def test_fast_state_is_per_session(plugin):

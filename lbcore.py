@@ -81,8 +81,9 @@ _HERMES_TEXT_RE = re.compile(
 )
 _TURN_STARTS_MAX = 256
 _turn_starts_lock = threading.Lock()
-# (turn_id, task_id) -> index, text length and salted hash of the user message that began the turn, and whether
-# it asked for [keep-images]. A turn's calls share one process; side questions share a turn_id but not a task_id.
+# (turn_id, task_id) -> index and text length of the user message that began the turn, a salted hash of that text
+# and the images up to it, and whether it asked for [keep-images]. A turn's calls share one process; side questions
+# share a turn_id but not a task_id.
 _turn_starts: collections.OrderedDict[tuple[str, Any], tuple[int, int, int, bool]] = collections.OrderedDict()
 _redeem_lock = threading.Lock()
 _redeem_in_flight: set[tuple[Any, str, str]] = set()
@@ -356,23 +357,37 @@ def image_retention(cfg: Mapping[str, Any] | None = None) -> str:
     return "turn" if isinstance(value, str) and value.strip().lower() == "turn" else "history"
 
 
-def _user_message(item: Mapping[str, Any]) -> tuple[str, Any] | None:
-    """The text the user wrote and the first image or other attachment, or None for any other item."""
+def _user_message(item: Mapping[str, Any]) -> tuple[str, bool] | None:
+    """The text the user wrote and whether anything is attached, or None for any other item."""
     if item.get("role") != "user" or item.get("type") not in (None, "message"):
         return None
     content = item.get("content")
     parts = content if isinstance(content, list) else [{"type": "input_text", "text": content}]
     texts = [part["text"] for part in parts if isinstance(part, Mapping) and isinstance(part.get("text"), str)]
-    attachment = next((p for p in parts if isinstance(p, Mapping) and p.get("type") != "input_text"), None)
-    return _ADDED_BEFORE_RE.sub("", "\n".join(texts), count=1), attachment
+    attached = any(isinstance(part, Mapping) and part.get("type") != "input_text" for part in parts)
+    return _ADDED_BEFORE_RE.sub("", "\n".join(texts), count=1), attached
+
+
+def _start_digest(items: list[dict[str, Any]], text: str) -> int:
+    """Salted hash of the text and of every image in ``items``: which it is and where."""
+    images = []
+    for index, item in enumerate(items):
+        parts = item.get("output" if item.get("type") == "function_call_output" else "content")
+        for position, part in enumerate(parts if isinstance(parts, list) else ()):
+            if isinstance(part, Mapping) and part.get("type") == "input_image":
+                # A fresh tool call can return the same pixels in the same slot after compaction.
+                carrier = (item.get("type"), item.get("role"), item.get("call_id"))
+                images.append((index, position, carrier, part.get("image_url"), part.get("file_id")))
+    return hash((text, *images))
 
 
 def _turn_start(items: list[dict[str, Any]], api_call_count: int, key: tuple[str, Any]) -> tuple[int, bool] | None:
     """Index of the user message that began the turn and whether it asked for [keep-images], or None if unknown.
 
     Hermes adds steers, nudges and corrections as user messages mid-turn and the wire doesn't mark them,
-    so only the turn's first call shows which message is the user's. Later calls append to that history;
-    if the message is no longer where it was, Hermes rewrote the history and the start is unknown.
+    so only the turn's first call shows which message is the user's. Later calls append to that history.
+    If the message or any image up to it changed or moved, Hermes rewrote the history and the start is
+    unknown. So an image can only be left out if the turn's first call already had it in that place.
     """
     with _turn_starts_lock:
         start = _turn_starts.get(key)
@@ -383,12 +398,12 @@ def _turn_start(items: list[dict[str, Any]], api_call_count: int, key: tuple[str
             for index in range(len(items) - 1, -1, -1):
                 if (message := _user_message(items[index])) is None:
                     continue
-                text, attachment = message
+                text, attached = message
                 if _HERMES_TEXT_RE.match(text):
                     own_turn = False  # Hermes began this turn: the user's last [keep-images] is over
-                elif (text or attachment) and not text.startswith(_CORRECTION):
+                elif (text or attached) and not text.startswith(_CORRECTION):
                     keep = own_turn and _KEEP_IMAGES_RE.match(text) is not None
-                    start = (index, len(text), hash(text or str(attachment)), keep)
+                    start = (index, len(text), _start_digest(items[: index + 1], text), keep)
                     break
             else:
                 return None
@@ -400,7 +415,7 @@ def _turn_start(items: list[dict[str, Any]], api_call_count: int, key: tuple[str
     if index >= len(items) or (message := _user_message(items[index])) is None:
         return None
     # Hermes can append a reminder to the message for one request, so compare only the original length.
-    return (index, keep) if hash(message[0][:length] or str(message[1])) == digest else None
+    return (index, keep) if _start_digest(items[: index + 1], message[0][:length]) == digest else None
 
 
 def omit_earlier_images(

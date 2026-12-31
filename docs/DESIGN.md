@@ -124,10 +124,13 @@ Hermes's provider `key_cmd`, `.env` or `auth.json`.
   and marks them only in its own history, not in the request. Counting model replies doesn't work
   either, because a reasoning-only reply can leave no trace. On a turn's first call the last user
   message is the user's own, apart from corrections and notices that are recognised by their text. The
-  plugin records that message's index, text length and salted hash, and whether it asked for
-  `[keep-images]`, under the `turn_id` and `task_id`, in memory only and for at most 256 turns. (Side
-  questions in one turn share a `turn_id`.) Later calls must find the same message at the same index. If they don't, or
-  there is no record, the request goes out unchanged. Checked against Hermes 1.1.2.
+  plugin records that message's index and text length, one salted hash of its text and of the images up to
+  it (position, message type and role, tool call ID, and image URL or file ID), and whether it asked for
+  `[keep-images]`. It keeps this under the `turn_id` and
+  `task_id`, in memory only and for at most 256 turns. (Side questions in one turn share a `turn_id`.)
+  Later calls must match that hash at the same index. If they don't, or there is no record, the request
+  goes out unchanged. So an image is only left out if the turn's first call already had it in the same
+  place. Checked against Hermes 1.1.2.
 - **Unattended runs.** No prompts, no blocking calls on the request path. Usage
   polling runs off the request path and fails quietly.
 
