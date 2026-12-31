@@ -266,6 +266,7 @@ def test_fetch_account_usage_http_errors(native_profile, usage_server, status):
 def test_fetch_account_usage_timeout(native_profile, usage_server, monkeypatch):
     base_url, state = usage_server
     state["delay_event"] = threading.Event()
+    state["body"] = b'{"account_pool_usage": {"secondary": 50}}'  # a late but good reply must not count
     mod = sys.modules[type(native_profile).__module__]
     monkeypatch.setattr(mod, "_USAGE_TIMEOUT", 0.15)
 
