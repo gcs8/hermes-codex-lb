@@ -123,6 +123,7 @@ compression:
 - **Fast** asks for the priority tier on the conversation and on subagents that use its model, not on
   subagents set to their own model, titles, compaction summaries or image descriptions. It wins over `/lbfast off` and `auto`. After a switch,
   `/lbfast status` may show the old state until your next message.
+- **Set the effort after switching.** Hermes puts it back to your default when Fast or 900K changes.
 - **"Model option update failed"** may appear in Desktop 1.1.2 when you turn Fast on. Fast still works;
   [NousResearch/hermes-agent#180603](https://github.com/NousResearch/hermes-agent/pull/180603) removes the message.
 - **900K** only changes when Hermes compacts. Without the second threshold line it compacts like the base model.
