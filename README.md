@@ -116,8 +116,8 @@ the provider supports it. It doesn't guarantee a cache hit or lower latency.
   after Hermes compacts the chat, changes or drops an earlier image, or after the plugin restarts.
 
 **To send every image again for one turn,** start your message with `[keep-images]`, followed by a
-space or a new line. It covers that message and the tool calls it leads to, not the next message or a
-turn Hermes starts by itself. Send it in a new message, not a mid-turn steer or correction.
+space or a new line. It covers that message, its tool calls and any turn Hermes starts by itself,
+until your next message. Send it in a new message, not a mid-turn steer or correction.
 The plugin recognizes Hermes 1.1.2 timestamps and the usual model-switch notes. A sender name,
 a joined background notice, or a note that a model override ended or was cleared can hide the
 marker. If that happens, send it again as a separate message.
@@ -133,8 +133,10 @@ What to expect:
 - The note doesn't suggest opening web addresses. For an image that came from a link or a tool, such as a
   screenshot, use `[keep-images]` or get the image again.
 - The model may answer from what it said about an image earlier. If the pixels matter, use `[keep-images]`.
-- If Hermes starts a turn by itself, for example when a background task finishes, images from your last
-  message are kept. A plugin or scheduled message that looks like ordinary text counts as a new message.
+- Once Hermes has answered your message, a turn it starts by itself, for example when a background task
+  finishes, leaves that message's images out too. They stay if the answer failed, was stopped or was still
+  running, if another provider answered, or if your message started with `[keep-images]`. A plugin or
+  scheduled message that looks like ordinary text counts as a new message.
 - `/btw`-style side questions count as a new message. The final summary Hermes asks for when it hits
   its step limit doesn't pass through plugins, so it includes all images.
 
