@@ -667,7 +667,7 @@ def get_fast(session_id: str, cfg: Mapping[str, Any] | None = None) -> str:
 _DEFAULT_GET_FAST = get_fast
 
 # Ids only Hermes knows, listed by codex-lb-native so the model picker shows a Fast switch.
-# Hermes turns ``-900k`` back into the real id itself, on every request.
+# Hermes turns ``-900k`` back into the real id itself on a chat's own requests.
 NATIVE_FAST_MODELS = {"gpt-6.3-astra-fast": "gpt-6.3-astra"}
 
 
@@ -679,7 +679,7 @@ def native_fast_base(provider: Any, model: Any) -> str | None:
 def picker_fast(session_id: str) -> bool | None:
     """Whether the model picker's Fast switch is on, from the model Hermes saved for this session.
 
-    None if Hermes hasn't saved it: a new session has no row before its first message.
+    None if Hermes hasn't saved it yet, as in a new session before its first message.
     """
     try:
         from hermes_constants import get_hermes_home
@@ -689,7 +689,7 @@ def picker_fast(session_id: str) -> bool | None:
             row = conn.execute("SELECT billing_provider, model FROM sessions WHERE id = ?", (session_id,)).fetchone()
     except Exception:  # no saved sessions yet, or a Hermes that stores them differently
         return None
-    return None if row is None else native_fast_base(*row) is not None
+    return native_fast_base(*row) is not None if row and all(row) else None
 
 
 def set_fast(session_id: str, value: str) -> None:

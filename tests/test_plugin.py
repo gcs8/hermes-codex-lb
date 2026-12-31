@@ -110,10 +110,14 @@ def test_lbfast_reports_the_pickers_fast_switch(plugin):
     def status():
         return plugin.mod._lbfast("status", session_id="s1")
 
-    assert status().startswith("codex-lb fast mode: off\nIf this new session's model ends in -fast")
+    unknown = "codex-lb fast mode: off\nIf this new session's model ends in -fast"
+    assert status().startswith(unknown)
     with closing(sqlite3.connect(Path(os.environ["HERMES_HOME"]) / "state.db")) as conn, conn:
         conn.execute("CREATE TABLE sessions (id TEXT, billing_provider TEXT, model TEXT)")
-        conn.execute("INSERT INTO sessions VALUES ('s1', 'codex-lb-native', 'gpt-6.3-astra-fast')")
+        conn.execute("INSERT INTO sessions VALUES ('s1', NULL, 'gpt-6.3-astra-fast')")
+    assert status().startswith(unknown)  # a row without its provider says nothing yet
+    with closing(sqlite3.connect(Path(os.environ["HERMES_HOME"]) / "state.db")) as conn, conn:
+        conn.execute("UPDATE sessions SET billing_provider = 'codex-lb-native'")
     assert status().startswith("codex-lb fast mode: on (Fast switch in the model picker)\n/lbfast: off, unused")
     assert "Fast stays on" in plugin.mod._lbfast("off", session_id="s1")
     for provider, model in (("codex-lb-native", "gpt-6.3-astra"), ("other", "gpt-6.3-astra-fast")):

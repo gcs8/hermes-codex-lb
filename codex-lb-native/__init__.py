@@ -60,6 +60,7 @@ def _pool_windows(reply: Any) -> tuple[UsageWindow, ...]:
         return ()
     return tuple(UsageWindow(label=label, used_percent=100.0 - value) for label, value in left)
 
+
 MODEL = "gpt-6.3-astra"
 # Not real models: Hermes Desktop folds these ids into MODEL's row as its Fast and 900K switches.
 # There is no "-900k-fast": Desktop has no switch for it, so the two can't be on together.
@@ -114,12 +115,10 @@ def native(services: ModelServices) -> ProviderProfile:
             # Titles, compaction summaries and image descriptions skip the plugin's middleware, and Hermes
             # doesn't always strip "-900k" there, so the real id goes in here. Overriding this
             # hook turns off Hermes' own reasoning field: add it back.
-            reasoning = {}
-            if reasoning_config:
-                on = reasoning_config.get("enabled") is not False
-                effort = {"effort": reasoning_config.get("effort") or "medium"} if on else {}
-                reasoning = {"reasoning": {"enabled": on, **effort}}
-            return reasoning, {"model": MODEL} if context.get("model") in (FAST, LARGE) else {}
+            from agent.reasoning_effort import generic_nested_reasoning
+
+            real = {"model": MODEL} if context.get("model") in (FAST, LARGE) else {}
+            return generic_nested_reasoning(reasoning_config), real
 
     return Native(
         name="codex-lb-native",
