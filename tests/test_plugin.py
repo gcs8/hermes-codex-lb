@@ -122,6 +122,15 @@ def _tool_round(call_id, *images):
     ]
 
 
+def _assistant_msg(text, **extra):
+    return {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": text}], **extra}
+
+
+def _answer(text):
+    """A finished model reply, as Hermes replays it. Text Hermes writes itself has no status."""
+    return _assistant_msg(text, status="completed", phase="final_answer")
+
+
 def _image_history():
     """A finished turn holding one attached and one tool image."""
     return [
@@ -237,18 +246,18 @@ def test_messages_hermes_adds_do_not_move_the_turn_start(plugin, call, added):
 def test_keep_images_covers_following_notice_turns(plugin):
     items = [*_image_history(), _user("[keep-images] second", PNG)]
     assert _sent_images(plugin, items) == [1, 4, 6]
-    notice_1 = [*items, {"role": "assistant", "content": "started"}, _user("[IMPORTANT: Background process p1 exited]")]
+    notice_1 = [*items, _answer("started"), _user("[IMPORTANT: Background process p1 exited]")]
     assert _sent_images(plugin, notice_1, turn_id="t2") == [1, 4, 6]
     assert _sent_images(plugin, [*notice_1, *_tool_round("call_2")], call=2, turn_id="t2") == [1, 4, 6]
-    notice_2 = [*notice_1, {"role": "assistant", "content": "checked"}, _user("[ASYNC DELEGATION COMPLETE — d1]")]
+    notice_2 = [*notice_1, _answer("checked"), _user("[ASYNC DELEGATION COMPLETE — d1]")]
     assert _sent_images(plugin, notice_2, turn_id="t3") == [1, 4, 6]
-    after_user = [*notice_2, {"role": "assistant", "content": "done"}, _user("thanks")]
+    after_user = [*notice_2, _answer("done"), _user("thanks")]
     assert _sent_images(plugin, after_user, turn_id="t4") == []
     # [keep-images] without its own attachment still keeps earlier images across following notices.
     no_attach = [
         *_image_history(),
         _user("[keep-images] watch the build"),
-        {"role": "assistant", "content": "started"},
+        _answer("started"),
         _user("[IMPORTANT: Background process p2 exited]"),
     ]
     assert _sent_images(plugin, no_attach, turn_id="t5") == [1, 4]
@@ -294,7 +303,7 @@ def test_notice_after_completed_answer_omits_answered_images(plugin, notice):
 
 
 def test_consecutive_notice_turns_keep_a_stable_prefix_and_keep_own_tool_images(plugin):
-    base = [_user("look", PNG), {"role": "assistant", "content": "started two jobs"}]
+    base = [_user("look", PNG), _answer("started two jobs")]
     n1 = [*base, _user("[IMPORTANT: Background process p1 exited]")]
     out_n1_c1 = _image_call(plugin, n1, turn_id="t2")["request"]["input"]
     assert _images(out_n1_c1) == []
@@ -305,10 +314,10 @@ def test_consecutive_notice_turns_keep_a_stable_prefix_and_keep_own_tool_images(
     assert out_n1_c2[: len(out_n1_c1)] == out_n1_c1
 
     # Once the notice turn answers, the next notice omits that tool image too, and later notices share the prefix.
-    n2 = [*n1_tool, {"role": "assistant", "content": "job 1 ok"}, _user("[IMPORTANT: Background process p2 exited]")]
+    n2 = [*n1_tool, _answer("job 1 ok"), _user("[IMPORTANT: Background process p2 exited]")]
     out_n2 = _image_call(plugin, n2, turn_id="t3")["request"]["input"]
     assert _images(out_n2) == []
-    n3 = [*n2, {"role": "assistant", "content": "job 2 ok"}, _user("[ASYNC DELEGATION COMPLETE — d1]")]
+    n3 = [*n2, _answer("job 2 ok"), _user("[ASYNC DELEGATION COMPLETE — d1]")]
     out_n3 = _image_call(plugin, n3, turn_id="t4")["request"]["input"]
     assert _images(out_n3) == []
     assert out_n3[: len(out_n2)] == out_n2
@@ -343,12 +352,8 @@ def test_mid_turn_steer_and_correction_keep_images_until_answered(plugin):
         items = [_user("look", PNG), *suffix]
         assert _sent_images(plugin, items, turn_id=f"t_mid_{i}") == [0]
         assert _sent_images(plugin, [*items, notice], turn_id=f"t_early_{i}") == [0]
-        answered = [*items, {"role": "assistant", "content": "done"}, notice]
+        answered = [*items, _answer("done"), notice]
         assert _sent_images(plugin, answered, turn_id=f"t_done_{i}") == []
-
-
-def _assistant_msg(text, **extra):
-    return {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": text}], **extra}
 
 
 @pytest.mark.parametrize(
@@ -414,7 +419,7 @@ def test_uncompleted_and_interrupted_answers_keep_images_before_notice(plugin, b
     unfinished = [*_image_history(), _user("second", PNG), *between, notice]
     assert _sent_images(plugin, unfinished, turn_id="t_unfinished") == [6]
     # Once a completed final answer lands, a later notice omits that turn's image too.
-    completed = [*_image_history(), _user("second", PNG), {"role": "assistant", "content": "done"}, notice]
+    completed = [*_image_history(), _user("second", PNG), _answer("done"), notice]
     assert _sent_images(plugin, completed, turn_id="t_completed") == []
 
 
@@ -430,7 +435,7 @@ def test_uncompleted_and_interrupted_answers_keep_images_before_notice(plugin, b
         [
             *_image_history(),
             _user("[CONTEXT COMPACTION — REFERENCE ONLY] summary"),
-            {"role": "assistant", "content": "ok"},
+            _answer("ok"),
             _user("[IMPORTANT: Background process p1 exited]"),
         ],
     ],
@@ -439,7 +444,7 @@ def test_uncompleted_and_interrupted_answers_keep_images_before_notice(plugin, b
 def test_unclear_notice_boundaries_send_complete_request(plugin, unclear):
     assert _image_call(plugin, unclear, turn_id="t_unclear") is None
     notice = _user("[IMPORTANT: Background process p1 exited]")
-    clear = [*_image_history(), _user("second", PNG), {"role": "assistant", "content": "done"}, notice]
+    clear = [*_image_history(), _user("second", PNG), _answer("done"), notice]
     assert _sent_images(plugin, clear, turn_id="t_clear") == []
 
 
@@ -451,20 +456,22 @@ def test_unclear_notice_boundaries_send_complete_request(plugin, unclear):
         "An earlier request in this chat was interrupted before Hermes finished it.",
         "Operation interrupted: retrying API call after error (retry 1/3).",
         "Operation interrupted during retry (timeout, attempt 2/3).",
+        "The model's action arrived cut off partway through, so Hermes didn't run it. Nothing was changed.",
+        "The image shows a red",  # the user pressed Stop while the answer was streaming
     ],
 )
-def test_failed_turn_text_from_hermes_is_not_an_answer(plugin, closing):
-    """Hermes closes a failed turn with its own assistant text; the model never saw the image."""
+def test_text_without_a_completed_status_is_not_an_answer(plugin, closing):
+    """Hermes closes a failed or stopped turn with assistant text of its own, which has no status."""
     notice = _user("[IMPORTANT: Background process p1 exited]")
     history = _image_history()
     items = [*history, _user("second", PNG), *_tool_round("call_1"), _assistant_msg(closing), notice]
     assert _sent_images(plugin, items, turn_id="t_failed") == [len(history)]
-    assert _sent_images(plugin, [*items, _assistant_msg("done"), notice], turn_id="t_answered") == []
+    assert _sent_images(plugin, [*items, _answer("done"), notice], turn_id="t_answered") == []
 
 
 def test_rewritten_history_during_notice_turn_sends_complete_request(plugin):
     notice = _user("[IMPORTANT: Background process p1 exited]")
-    items = [*_image_history(), _user("second", PNG), {"role": "assistant", "content": "started"}, notice]
+    items = [*_image_history(), _user("second", PNG), _answer("started"), notice]
     assert _sent_images(plugin, items, turn_id="t2") == []
     rewritten = [_user("summary", PNG), *items[-2:], *_tool_round("call_2")]
     assert _image_call(plugin, rewritten, call=2, turn_id="t2") is None

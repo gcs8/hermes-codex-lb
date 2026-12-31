@@ -89,13 +89,6 @@ _COMPACTION_USER_RE = re.compile(
     r"(?:\[(?:CONTEXT COMPACTION|CONTEXT SUMMARY\]:|PRIOR CONTEXT)"
     r"|Continue from the compressed conversation context above\.)"
 )
-# Assistant text Hermes writes itself when a turn was stopped, failed or compacted: not an answer.
-_NOT_AN_ANSWER_RE = re.compile(
-    r"\[(?:interrupt: no assistant output|response interrupted\]|This response was interrupted"
-    r"|the reply degenerated|CONTEXT COMPACTION|CONTEXT SUMMARY\]:|PRIOR CONTEXT)"
-    r"|Operation interrupted|Your request was not processed\.|This turn did not complete\."
-    r"|An earlier request in this chat was interrupted|An automated delivery was interrupted"
-)
 _TURN_STARTS_MAX = 256
 _turn_starts_lock = threading.Lock()
 # (turn_id, task_id) -> index and text length of the user message that began the turn, a salted hash of that text
@@ -399,16 +392,15 @@ def _start_digest(items: list[dict[str, Any]], text: str) -> int:
 
 
 def _answered(items: list[dict[str, Any]]) -> bool:
-    """Whether ``items`` ends with a finished reply. A pending tool call or a steer would come after it."""
+    """Whether ``items`` ends with a finished model reply. A pending tool call or a steer would come after it.
+
+    Hermes replays a model's own message with its status. Text Hermes writes itself to close a failed or
+    interrupted turn, and a partly streamed answer, has none, so the images stay.
+    """
     last = items[-1] if items else {}
-    if last.get("role") != "assistant" or last.get("status") not in (None, "completed"):
-        return False
-    if last.get("phase") not in (None, "", "final_answer", "final"):
-        return False
-    content = last.get("content")
-    parts = content if isinstance(content, list) else [{"text": content}]
-    text = "".join(p["text"] for p in parts if isinstance(p, Mapping) and isinstance(p.get("text"), str)).strip()
-    return bool(text) and _NOT_AN_ANSWER_RE.match(text) is None
+    return (
+        last.get("role") == "assistant" and last.get("status") == "completed" and last.get("phase") != "commentary"
+    )
 
 
 def _find_turn_start(items: list[dict[str, Any]]) -> tuple[int, int, int, bool] | None:

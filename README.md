@@ -134,9 +134,9 @@ What to expect:
   screenshot, use `[keep-images]` or get the image again.
 - The model may answer from what it said about an image earlier. If the pixels matter, use `[keep-images]`.
 - Once Hermes has answered your message, a turn it starts by itself, for example when a background task
-  finishes, leaves that message's images out too. They stay if the answer failed or was still running, or
-  if your message started with `[keep-images]`. If you stop an answer after text has appeared, it counts
-  as finished. A plugin or scheduled message that looks like ordinary text counts as a new message.
+  finishes, leaves that message's images out too. They stay if the answer failed, was stopped or was still
+  running, if another provider answered, or if your message started with `[keep-images]`. A plugin or
+  scheduled message that looks like ordinary text counts as a new message.
 - `/btw`-style side questions count as a new message. The final summary Hermes asks for when it hits
   its step limit doesn't pass through plugins, so it includes all images.
 
