@@ -35,10 +35,11 @@ def _wants_priority(request: dict[str, Any], session_id: Any, api_call_count: An
         return False
 
 
-def _on_native_fast(request: Any = None, provider: Any = None, **_: Any) -> Any:
+def _on_native_fast(request: Any = None, provider: Any = None, base_url: Any = None, **_: Any) -> Any:
     """Send a picker ``-fast`` id as the real model at the priority tier. Runs before the rest."""
-    base = lbcore.native_fast_base(provider, request.get("model")) if isinstance(request, dict) else None
-    if base is None:
+    base = lbcore.NATIVE_FAST_MODELS.get(str(request.get("model"))) if isinstance(request, dict) else None
+    # A subagent sent to the same gateway by URL inherits the id under another provider name.
+    if base is None or not (provider == lbcore.NATIVE_PROVIDER or lbcore.is_codex_lb_url(base_url)):
         return None
     changes = {"model": base}
     extra = request.get("extra_body")

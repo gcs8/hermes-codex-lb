@@ -109,6 +109,13 @@ def native(services: ModelServices) -> ProviderProfile:
             # Hermes doesn't read model_capabilities for this. MODEL keeps the window it already had.
             return 900_000 if model in (FAST, LARGE) else None
 
+        def supported_reasoning_efforts(self, model: str | None) -> tuple[str, ...] | None:
+            # Hermes picks these by model id before the plugin restores the real one. It doesn't know FAST,
+            # and would lower "max".
+            from agent.reasoning_effort import codex_supported_efforts
+
+            return codex_supported_efforts(MODEL) if model == FAST else None
+
         def build_api_kwargs_extras(
             self, *, reasoning_config: dict[str, Any] | None = None, **context: Any
         ) -> tuple[dict[str, Any], dict[str, Any]]:

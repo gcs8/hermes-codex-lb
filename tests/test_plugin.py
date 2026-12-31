@@ -79,8 +79,8 @@ def test_fast_on_adds_priority_only_for_codex_lb(plugin):
 
 
 def test_picker_fast_id_becomes_the_real_model_at_the_priority_tier(plugin):
-    def send(request, provider="codex-lb-native"):
-        out = plugin.mod._on_native_fast(request=request, provider=provider, base_url=BASE, session_id="s1")
+    def send(request, provider="codex-lb-native", url="http://native.test/v1"):
+        out = plugin.mod._on_native_fast(request=request, provider=provider, base_url=url, session_id="s1")
         return out and out["request"]
 
     fast = {**_request(), "model": "gpt-6.3-astra-fast", "prompt_cache_key": "pck_a"}
@@ -91,6 +91,7 @@ def test_picker_fast_id_becomes_the_real_model_at_the_priority_tier(plugin):
     for model in ("gpt-6.3-astra", "gpt-6.3-astra-900k", "gpt-x-fast", None, ["gpt-6.3-astra-fast"]):
         assert send({**fast, "model": model}) is None
     assert send(fast, provider="openai-codex") is None and send(None) is None
+    assert send(fast, provider="custom", url=BASE) == send(fast)  # a subagent pointed at the gateway by URL
 
     # It has to run first: the next one sees the tier and still splits subagent cache keys.
     ctx = Mock()

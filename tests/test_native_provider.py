@@ -442,6 +442,19 @@ def test_picker_variants_switch_validate_and_leave_side_calls_as_they_were(tmp_p
     assert trigger == {fast: 243_000, large: 765_000}
     assert resolve_model_threshold(base, thresholds, 0.5, name) == 0.27
 
+    # Main turns: Hermes chooses the reasoning field before the plugin restores the real id.
+    from agent.transports.codex import ResponsesApiTransport
+
+    def reasoning(model, config):
+        kwargs = ResponsesApiTransport().build_kwargs(
+            model, [{"role": "user", "content": "hi"}], [], provider=name, base_url=URL, reasoning_config=config
+        )
+        return kwargs.get("reasoning")
+
+    assert reasoning(base, {"enabled": True, "effort": "max"})["effort"] == "max"
+    for config in ({"enabled": True, "effort": "max"}, {"enabled": False}, None):
+        assert reasoning(fast, config) == reasoning(large, config) == reasoning(base, config)
+
     # Titles, compaction summaries and image descriptions take the model id and reasoning from this hook.
     def extras(model, reasoning=None):
         return profile.build_api_kwargs_extras(reasoning_config=reasoning, model=model, base_url=URL)
