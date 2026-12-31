@@ -79,6 +79,10 @@ tools and native image input. The only supported use is selecting it for a sessi
    keys and tier counts on this route.
 3. In a session, run `/model gpt-6.3-astra --provider codex-lb-native --session`.
 
+When both variables are set, the Hermes model picker also shows the remaining account pool for
+`CODEX_LB_NATIVE_API_KEY` on the `codex-lb-native` row, fetched in the background from
+`GET {CODEX_LB_NATIVE_BASE_URL}/usage`. It uses that inference key, never `CODEX_LB_PLUGIN_API_KEY`.
+
 **Switch back before removing the plugin or its settings.** In every session you plan to
 resume, run `/model <previous-model> --provider <previous-provider> --session`. Confirm the
 provider and try a harmless prompt before removing the two variables. If you can't verify a
@@ -155,7 +159,8 @@ What to expect:
   base URL is rejected. Set `NO_PROXY` (or unset proxy vars) to bypass proxies.
 - **Network, `codex-lb-native`:** when you select it, Hermes sends your conversation, including
   images and tool results, to `CODEX_LB_NATIVE_BASE_URL` with `CODEX_LB_NATIVE_API_KEY`. Once both
-  are set, Hermes may also request that URL's `/models` list, for example in the model picker.
+  are set, Hermes may also request that URL's `/models` list and `/usage` pool remaining percentages
+  for the model picker and `/usage`.
 - **Model requests:** adds `service_tier: "priority"` to requests bound for any configured URL in
   `base_urls`, only while fast mode is on for that session. The priority tier uses more of your
   subscription quota.

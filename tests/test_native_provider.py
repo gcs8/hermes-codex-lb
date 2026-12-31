@@ -1,8 +1,15 @@
 """codex-lb-native through a real Hermes checkout. Skipped by the standalone runner."""
 
 import json
+import logging
 import os
 import shutil
+import socket
+import sys
+import threading
+import urllib.request
+from contextlib import closing
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
@@ -12,6 +19,85 @@ if not hasattr(manifest, "companion_providers"):
     pytest.skip("needs Hermes with provides_model_providers", allow_module_level=True)
 
 URL = "http://lb.test:2455/v1"
+
+
+def _make_usage_server():
+    """Start a local HTTP server whose response can be reconfigured per test."""
+    state = {
+        "status": 200,
+        "body": b"{}",
+        "headers": {"Content-Type": "application/json"},
+        "chunked": False,
+        "delay_event": None,
+        "requests": [],
+    }
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_GET(self):  # noqa: N802 - BaseHTTPRequestHandler hook
+            state["requests"].append((self.command, self.path, dict(self.headers)))
+            event = state["delay_event"]
+            if event is not None:
+                event.wait(timeout=5.0)
+            body = state["body"]
+            self.send_response(state["status"])
+            headers = dict(state["headers"])
+            if state["chunked"]:
+                headers["Transfer-Encoding"] = "chunked"
+            else:
+                headers.setdefault("Content-Length", str(len(body)))
+            for name, value in headers.items():
+                self.send_header(name, value)
+            self.send_header("Connection", "close")
+            self.end_headers()
+            try:
+                if state["chunked"]:
+                    chunk_size = 65536
+                    for start in range(0, len(body), chunk_size):
+                        piece = body[start : start + chunk_size]
+                        self.wfile.write(f"{len(piece):x}\r\n".encode("ascii") + piece + b"\r\n")
+                    self.wfile.write(b"0\r\n\r\n")
+                else:
+                    self.wfile.write(body)
+                self.wfile.flush()
+            except OSError:
+                pass
+
+        def log_message(self, format, *args):  # noqa: A002 - BaseHTTPRequestHandler signature
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server, thread, state
+
+
+@pytest.fixture
+def usage_server():
+    server, thread, state = _make_usage_server()
+    base_url = f"http://127.0.0.1:{server.server_port}/v1"
+    try:
+        yield base_url, state
+    finally:
+        if state["delay_event"] is not None:
+            state["delay_event"].set()
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5.0)
+
+
+@pytest.fixture
+def native_profile(tmp_path, monkeypatch):
+    from providers import get_provider_profile
+
+    home = tmp_path / ".hermes"
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    shutil.copytree(Path(os.environ["CODEX_LB_PLUGIN_DIR"]), home / "plugins/codex-lb")
+    (home / "config.yaml").write_text(json.dumps({"plugins": {"enabled": ["codex-lb"]}}))
+    profile = get_provider_profile("codex-lb-native")
+    assert profile is not None
+    return profile
 
 
 def test_native_provider_uses_only_its_own_key_and_url(tmp_path, monkeypatch):
@@ -44,3 +130,277 @@ def test_native_provider_uses_only_its_own_key_and_url(tmp_path, monkeypatch):
     assert resolve_runtime_provider(requested="other")["api_key"] == "dummy-other-key-0001"
     with pytest.raises(AuthError):  # a key alone never makes it the automatic provider
         resolve_provider("auto")
+
+
+def test_account_usage_policy(native_profile):
+    from agent.account_usage import declared_account_usage_policy
+
+    raw = native_profile.account_usage_policy()
+    assert raw["display_mode"] == "persistent"
+    assert raw["fetch_mode"] == "background"
+    assert raw["precision"] == 0
+    assert isinstance(raw["summary_label"], str) and raw["summary_label"].strip()
+
+    normalized = declared_account_usage_policy("codex-lb-native")
+    assert normalized is not None
+    assert normalized["display_mode"] == "persistent"
+    assert normalized["fetch_mode"] == "background"
+    assert normalized["precision"] == 0
+    assert normalized["show_unavailable"] is True
+    assert normalized["summary_label"] == raw["summary_label"]
+
+
+def test_fetch_account_usage_both_windows_and_secrets_resolution(native_profile, usage_server, monkeypatch):
+    base_url, state = usage_server
+    state["body"] = json.dumps({"account_pool_usage": {"primary": 75, "secondary": 60.5}}).encode()
+    monkeypatch.setenv("CODEX_LB_PLUGIN_API_KEY", "dummy-plugin-key-never-use")
+    monkeypatch.setenv("CODEX_LB_NATIVE_API_KEY", "dummy-inference-key-123")
+    monkeypatch.setenv("CODEX_LB_NATIVE_BASE_URL", base_url)
+
+    usage = native_profile.fetch_account_usage()
+    assert usage is not None
+    assert usage.provider == "codex-lb-native"
+    assert usage.unavailable_reason == ""
+    assert len(usage.windows) == 2
+    assert usage.windows[0].label == "5-hour"
+    assert usage.windows[0].used_percent == 25.0
+    assert usage.windows[0].reset_at is None
+    assert usage.windows[0].scope == "account"
+    assert usage.windows[1].label == "Weekly"
+    assert usage.windows[1].used_percent == 39.5
+    assert usage.windows[1].reset_at is None
+    assert usage.windows[1].scope == "account"
+
+    assert len(state["requests"]) == 1
+    method, path, headers = state["requests"][0]
+    assert method == "GET"
+    assert path == "/v1/usage"
+    assert headers.get("Authorization") == "Bearer dummy-inference-key-123"
+
+
+def test_fetch_account_usage_never_uses_plugin_api_key(native_profile, usage_server, monkeypatch):
+    base_url, state = usage_server
+    state["body"] = json.dumps({"account_pool_usage": {"primary": 50, "secondary": 50}}).encode()
+    monkeypatch.setenv("CODEX_LB_PLUGIN_API_KEY", "dummy-plugin-key-only")
+    monkeypatch.delenv("CODEX_LB_NATIVE_API_KEY", raising=False)
+    monkeypatch.setenv("CODEX_LB_NATIVE_BASE_URL", base_url)
+
+    assert native_profile.fetch_account_usage() is None
+    assert state["requests"] == []
+
+    monkeypatch.setenv("CODEX_LB_NATIVE_API_KEY", "dummy-native-key-only")
+    usage = native_profile.fetch_account_usage()
+    assert usage is not None and len(usage.windows) == 2
+    assert len(state["requests"]) == 1
+    assert state["requests"][0][2].get("Authorization") == "Bearer dummy-native-key-only"
+
+
+def test_fetch_account_usage_weekly_only(native_profile, usage_server):
+    base_url, state = usage_server
+    state["body"] = json.dumps({"account_pool_usage": {"primary": None, "secondary": 83}}).encode()
+
+    usage = native_profile.fetch_account_usage(base_url=base_url, api_key="dummy-key")
+    assert usage is not None
+    assert usage.unavailable_reason == ""
+    assert len(usage.windows) == 1
+    assert usage.windows[0].label == "Weekly"
+    assert usage.windows[0].used_percent == 17.0
+    assert usage.windows[0].reset_at is None
+
+
+def test_fetch_account_usage_zero_and_full_remaining(native_profile, usage_server):
+    base_url, state = usage_server
+    state["body"] = json.dumps({"account_pool_usage": {"primary": 0, "secondary": 100}}).encode()
+
+    usage = native_profile.fetch_account_usage(base_url=base_url, api_key="dummy-key")
+    assert usage is not None
+    assert usage.unavailable_reason == ""
+    assert [(w.label, w.used_percent, w.reset_at) for w in usage.windows] == [
+        ("5-hour", 100.0, None),
+        ("Weekly", 0.0, None),
+    ]
+
+
+@pytest.mark.parametrize(
+    "raw_body",
+    [
+        b'{"account_pool_usage": {"primary": null, "secondary": null}}',
+        b"{}",
+        b'{"account_pool_usage": null}',
+        b'{"account_pool_usage": []}',
+        b"[]",
+        b"not json",
+        b'{"account_pool_usage": {"primary": "50", "secondary": 80}}',
+        b'{"account_pool_usage": {"primary": true, "secondary": 80}}',
+        b'{"account_pool_usage": {"primary": false, "secondary": 80}}',
+        b'{"account_pool_usage": {"primary": -1, "secondary": 80}}',
+        b'{"account_pool_usage": {"primary": 101, "secondary": 80}}',
+        b'{"account_pool_usage": {"primary": NaN, "secondary": 80}}',
+        b'{"account_pool_usage": {"primary": Infinity, "secondary": 80}}',
+        b'{"account_pool_usage": {"primary": 1e400, "secondary": 80}}',
+        (f'{{"account_pool_usage": {{"primary": {10**400}, "secondary": 80}}}}').encode(),
+    ],
+)
+def test_fetch_account_usage_unavailable_on_null_missing_or_bad_types(native_profile, usage_server, raw_body):
+    base_url, state = usage_server
+    state["body"] = raw_body
+
+    usage = native_profile.fetch_account_usage(base_url=base_url, api_key="dummy-key")
+    assert usage is not None
+    assert usage.windows == ()
+    assert usage.unavailable_reason
+
+
+@pytest.mark.parametrize("status", [401, 403, 404, 500])
+def test_fetch_account_usage_http_errors(native_profile, usage_server, status):
+    base_url, state = usage_server
+    state["status"] = status
+    state["body"] = b'{"error": "denied"}'
+
+    usage = native_profile.fetch_account_usage(base_url=base_url, api_key="dummy-key")
+    assert usage is not None
+    assert usage.windows == ()
+    assert f"HTTP {status}" in usage.unavailable_reason
+
+
+def test_fetch_account_usage_timeout(native_profile, usage_server, monkeypatch):
+    base_url, state = usage_server
+    state["delay_event"] = threading.Event()
+    mod = sys.modules[type(native_profile).__module__]
+    monkeypatch.setattr(mod, "_USAGE_TIMEOUT", 0.15)
+
+    usage = native_profile.fetch_account_usage(base_url=base_url, api_key="dummy-key")
+    assert usage is not None
+    assert usage.windows == ()
+    assert usage.unavailable_reason
+
+
+@pytest.mark.parametrize("chunked", [False, True])
+def test_fetch_account_usage_oversized_body(native_profile, usage_server, chunked):
+    base_url, state = usage_server
+    state["chunked"] = chunked
+    state["body"] = b"{" + b" " * (1 << 20) + b"}"
+
+    usage = native_profile.fetch_account_usage(base_url=base_url, api_key="dummy-key")
+    assert usage is not None
+    assert usage.windows == ()
+    assert "large" in usage.unavailable_reason.lower()
+
+
+@pytest.mark.parametrize("status", [301, 302, 307, 308])
+def test_fetch_account_usage_refuses_redirect_to_another_host(native_profile, usage_server, status):
+    base_url, state = usage_server
+    trap_server, trap_thread, trap_state = _make_usage_server()
+    try:
+        trap_url = f"http://127.0.0.1:{trap_server.server_port}/steal"
+        state["status"] = status
+        state["headers"] = {"Location": trap_url}
+        state["body"] = b""
+
+        usage = native_profile.fetch_account_usage(base_url=base_url, api_key="secret-redirect-key")
+        assert usage is not None
+        assert usage.windows == ()
+        assert f"HTTP {status}" in usage.unavailable_reason
+        assert trap_state["requests"] == []
+    finally:
+        trap_server.shutdown()
+        trap_server.server_close()
+        trap_thread.join(timeout=5.0)
+
+
+def test_fetch_account_usage_placeholder_url_makes_no_request(native_profile, usage_server, monkeypatch):
+    base_url, state = usage_server
+    state["body"] = json.dumps({"account_pool_usage": {"primary": 90, "secondary": 80}}).encode()
+    live = native_profile.fetch_account_usage(base_url=base_url, api_key="dummy-key")
+    assert live is not None and len(live.windows) == 2
+
+    mod = sys.modules[type(native_profile).__module__]
+    opened = []
+    monkeypatch.setattr(urllib.request.OpenerDirector, "open", lambda self, *a, **kw: opened.append(a))
+
+    monkeypatch.setenv("CODEX_LB_NATIVE_API_KEY", "dummy-key")
+    monkeypatch.delenv("CODEX_LB_NATIVE_BASE_URL", raising=False)
+    assert native_profile.fetch_account_usage() is None
+    assert native_profile.fetch_account_usage(base_url=mod.NO_URL, api_key="dummy-key") is None
+    assert native_profile.fetch_account_usage(base_url=mod.NO_URL + "/", api_key="dummy-key") is None
+    assert opened == []
+
+
+def test_fetch_account_usage_never_leaks_key_or_url_in_logs_or_errors(
+    native_profile, usage_server, monkeypatch, caplog
+):
+    from agent.account_usage import fetch_account_usage
+
+    base_url, state = usage_server
+    secret_key = "secret-native-key-sentinel-98765"
+    url_sentinel = "secret-path-sentinel-54321"
+    body_sentinel = "secret-body-sentinel-11111"
+    custom_base = base_url.replace("/v1", f"/{url_sentinel}/v1")
+
+    monkeypatch.setenv("CODEX_LB_NATIVE_API_KEY", secret_key)
+    monkeypatch.setenv("CODEX_LB_NATIVE_BASE_URL", custom_base)
+
+    # Grab a closed local port for a guaranteed connection-refused transport failure.
+    with closing(socket.socket(socket.AF_INET, socket.SOCK_STREAM)) as sock:
+        sock.bind(("127.0.0.1", 0))
+        closed_port = sock.getsockname()[1]
+    dead_base = f"http://127.0.0.1:{closed_port}/{url_sentinel}/v1"
+
+    errors: list[BaseException] = []
+    reasons: list[str] = []
+    with caplog.at_level(logging.DEBUG):
+        for status, headers, body in (
+            (401, {}, f"{secret_key} {custom_base} {body_sentinel}".encode()),
+            (500, {}, f"{secret_key} {body_sentinel}".encode()),
+            (302, {"Location": f"http://127.0.0.1:{closed_port}/other"}, b""),
+            (200, {}, f"bad-json-{secret_key}-{body_sentinel}".encode()),
+        ):
+            state["status"] = status
+            state["headers"] = headers
+            state["body"] = body
+            snap = fetch_account_usage("codex-lb-native", on_error=errors.append)
+            assert snap is not None and not snap.available
+            reasons.append(snap.unavailable_reason or "")
+
+        dead_snap = fetch_account_usage(
+            "codex-lb-native", base_url=dead_base, api_key=secret_key, on_error=errors.append
+        )
+        assert dead_snap is not None and not dead_snap.available
+        reasons.append(dead_snap.unavailable_reason or "")
+
+    combined = "\n".join([caplog.text, *reasons, *(str(exc) for exc in errors)])
+    for sentinel in (secret_key, url_sentinel, body_sentinel, custom_base, dead_base):
+        assert sentinel not in combined
+
+
+def test_picker_row_shows_persistent_pool_usage_and_unavailable(native_profile, usage_server, monkeypatch):
+    from agent import account_usage_cache as cache
+    from hermes_cli import inventory
+
+    base_url, state = usage_server
+    state["body"] = json.dumps({"account_pool_usage": {"primary": 80, "secondary": 65}}).encode()
+    monkeypatch.setenv("CODEX_LB_NATIVE_API_KEY", "dummy-picker-key-1")
+    monkeypatch.setenv("CODEX_LB_NATIVE_BASE_URL", base_url)
+
+    for thread in cache.refresh_account_usage_async(["codex-lb-native"]):
+        thread.join(timeout=5.0)
+    row = {"slug": "codex-lb-native", "authenticated": True}
+    inventory._apply_usage([row])
+    usage = row["usage"]
+    assert usage["display_mode"] == "persistent"
+    assert usage["precision"] == 0
+    assert usage["summary_label"]
+    assert usage["windows"] == [
+        {"label": "5-hour", "used_percent": 20.0, "resets_at": None, "scope": "account"},
+        {"label": "Weekly", "used_percent": 35.0, "resets_at": None, "scope": "account"},
+    ]
+
+    state["status"] = 500
+    state["body"] = b"{}"
+    cache._last_try.clear()
+    for thread in cache.refresh_account_usage_async(["codex-lb-native"]):
+        thread.join(timeout=5.0)
+    row_after = {"slug": "codex-lb-native", "authenticated": True}
+    inventory._apply_usage([row_after])
+    assert row_after["usage"]["unavailable"] is True
+    assert "windows" not in row_after["usage"]
