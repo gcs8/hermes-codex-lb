@@ -100,6 +100,39 @@ can save that combination. If it's already your default:
    URL or absent.
 3. Start a new session and select `codex-lb-native` with `--session` as above.
 
+### Optional: Fast and 900K switches in the model picker
+
+The provider lists `gpt-6.3-astra-fast` and `gpt-6.3-astra-900k` next to `gpt-6.3-astra`. Hermes Desktop
+is built to show such ids as **Fast** and **900K** switches on the base model's row. Both are off until you
+turn them on. They aren't real models: the plugin or Hermes puts the real id back before sending.
+To let Hermes select them, and to compact at a different size with 900K on, add this to `config.yaml`:
+
+```yaml
+providers:
+  codex-lb-native:
+    models:            # only this key: no URL or API key here
+      gpt-6.3-astra-fast: {}
+      gpt-6.3-astra-900k: {}
+compression:
+  model_thresholds:
+    "codex-lb-native:gpt-6.3-astra": 0.27        # about 243K, also used with Fast on
+    "codex-lb-native:gpt-6.3-astra-900k": 0.85   # about 765K
+```
+
+- **One at a time.** Fast and 900K can't both be on.
+- **Fast** asks for the priority tier on the conversation and on subagents that use its model, not on
+  subagents set to their own model, titles, compaction summaries or image descriptions. It wins over `/lbfast off` and `auto`. After a switch,
+  `/lbfast status` may show the old state until your next message.
+- **Set the effort after switching.** Hermes puts it back to your default when Fast or 900K changes.
+- **"Model option update failed"** may appear in Desktop 1.1.2 when you turn Fast on. Fast still works;
+  [NousResearch/hermes-agent#180603](https://github.com/NousResearch/hermes-agent/pull/180603) removes the message.
+- **900K** only changes when Hermes compacts. Without the second threshold line it compacts like the base model.
+- **Switching** changes the model name in the system prompt, so the cached prefix isn't reused until you
+  switch back. Turning Fast on or off also leaves out encrypted reasoning made under the other id.
+- **Your gateway must accept `gpt-6.3-astra-fast`.** The final summary Hermes asks for at its step limit
+  skips the plugin and sends that name. codex-lb needs
+  [gcs8/codex-lb#117](https://github.com/gcs8/codex-lb/pull/117) for this, or that summary fails.
+
 ### Optional: leave out images from earlier turns
 
 In our tests on Dec 30, 2026, requests that contained a PNG reported 0 cached tokens, and so did every
@@ -147,7 +180,7 @@ What to expect:
   `https://set-codex-lb-native-base-url.invalid/v1`. That name is reserved and shouldn't resolve, but
   your DNS server or proxy sees it, and a proxy or DNS server that answers for it could receive the
   connection.
-- **Name:** don't call an entry under `providers:` `codex-lb-native`. Hermes would use that entry.
+- **Name:** don't give an entry called `codex-lb-native` under `providers:` a URL. Hermes would use that entry.
 - **Context:** 900,000 is what Hermes plans for. Your gateway and account must allow it.
 
 ## What it does on your machine (disclosure)
@@ -164,7 +197,8 @@ What to expect:
   are set, Hermes may also request that URL's `/models` list and `/usage` pool remaining percentages
   for the model picker and `/usage`.
 - **Model requests:** adds `service_tier: "priority"` to requests bound for any configured URL in
-  `base_urls`, only while fast mode is on for that session. The priority tier uses more of your
+  `base_urls`, only while fast mode is on for that session, and to `codex-lb-native` requests while the
+  model picker's Fast switch is on. The priority tier uses more of your
   subscription quota.
 - **Cache keys:** replaces `prompt_cache_key` on subagent requests bound for those URLs, unless
   you set `shared`.
@@ -186,7 +220,8 @@ What to expect:
 
 - `/lbfast` uses only the `session_id` passed by Hermes. If it is missing or blank,
   the command returns “No active session.” without reading or changing session state.
-- The built-in `/fast` and the model picker's Fast toggle don't drive this; use `/lbfast`.
+- The built-in `/fast` doesn't drive this; use `/lbfast`. The model picker's Fast switch works only on
+  `codex-lb-native`.
   If you had `agent.service_tier` set, it does nothing on a codex-lb provider anyway.
 - Per-account detail and error breakdowns need a summary endpoint in codex-lb
   (gcs8/codex-lb#1).

@@ -2,6 +2,7 @@
 
 * ``llm_request`` middleware adds ``service_tier: "priority"`` to requests bound for a
   configured codex-lb base URL when the session's fast mode says so.
+* On ``codex-lb-native``, a picker ``-fast`` model id is sent as the real model at that tier.
 * The same middleware gives each subagent its own ``prompt_cache_key`` on those URLs.
 * With ``image_retention: turn`` it also leaves earlier turns' images out of ``codex-lb-native`` requests.
 * ``llm_execution`` middleware records the tier the response was actually served at.
@@ -32,6 +33,19 @@ def _wants_priority(request: dict[str, Any], session_id: Any, api_call_count: An
     except Exception:
         log.debug("Could not determine the requested tier", exc_info=True)
         return False
+
+
+def _on_native_fast(request: Any = None, provider: Any = None, base_url: Any = None, **_: Any) -> Any:
+    """Send a picker ``-fast`` id as the real model at the priority tier. Runs before the rest."""
+    base = lbcore.NATIVE_FAST_MODELS.get(str(request.get("model"))) if isinstance(request, dict) else None
+    # A subagent sent to the same gateway by URL inherits the id under another provider name.
+    if base is None or not (provider == lbcore.NATIVE_PROVIDER or lbcore.is_codex_lb_url(base_url)):
+        return None
+    changes = {"model": base}
+    extra = request.get("extra_body")
+    if not (request.get("service_tier") or (isinstance(extra, Mapping) and extra.get("service_tier"))):
+        changes["service_tier"] = lbcore.PRIORITY
+    return {"request": {**request, **changes}, "source": _SOURCE, "reason": "Fast switch on in the model picker"}
 
 
 def _on_llm_request(
@@ -116,6 +130,11 @@ def _status_text(session_id: str) -> str:
     current = lbcore.get_fast(session_id, cfg=cfg)
     summary = lbcore.tier_summary(session_id)
     lines = [f"codex-lb fast mode: {current}"]
+    picker = lbcore.picker_fast(session_id)
+    if picker:
+        lines = ["codex-lb fast mode: on (Fast switch in the model picker)", f"/lbfast: {current}, unused for now"]
+    elif picker is None and current != "on":
+        lines.append("If this new session's model ends in -fast, fast is on anyway. That shows here after one message.")
     if summary["priority_requested"]:
         by_tier = ", ".join(f"{n} {_tier_word(tier)}" for tier, n in summary["priority_reported_by_tier"].items())
         lines.append(f"reported tier for {summary['priority_requested']} priority request(s): {by_tier}")
@@ -141,6 +160,8 @@ def _lbfast(raw_args: str = "", session_id: str | None = None) -> str:
         if arg in ("", "status"):
             return _status_text(session_id)
         lbcore.set_fast(session_id, arg)
+        if lbcore.picker_fast(session_id):
+            return f"Saved /lbfast {arg}. Fast stays on while the Fast switch in the model picker is on."
     except Exception:
         log.debug("Could not access fast mode settings", exc_info=True)
         return "Fast mode settings are unavailable. Try /lbfast again."
@@ -149,6 +170,7 @@ def _lbfast(raw_args: str = "", session_id: str | None = None) -> str:
 
 
 def register(ctx) -> None:
+    ctx.register_middleware("llm_request", _on_native_fast)
     ctx.register_middleware("llm_request", _on_llm_request)
     ctx.register_middleware("llm_execution", _on_llm_execution)
     ctx.register_command(

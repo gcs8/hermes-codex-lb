@@ -405,3 +405,65 @@ def test_picker_row_shows_persistent_pool_usage_and_unavailable(native_profile, 
     inventory._apply_usage([row_after])
     assert row_after["usage"]["unavailable"] is True
     assert "windows" not in row_after["usage"]
+
+
+def test_picker_variants_switch_validate_and_leave_side_calls_as_they_were(tmp_path, monkeypatch):
+    # Some Hermes modules run its startup check on import, which can update the checkout under test.
+    monkeypatch.setenv("HERMES_DISABLE_LAZY_INSTALLS", "1")
+    from agent.compaction.attempt import resolve_model_threshold
+    from agent.model_metadata import get_model_context_length
+    from hermes_cli import models
+    from hermes_cli.model_switch import _config_declares_model
+    from hermes_cli.runtime_provider import resolve_runtime_provider
+    from providers import get_provider_profile
+
+    base, name = "gpt-6.3-astra", "codex-lb-native"
+    fast, large = f"{base}-fast", f"{base}-900k"
+    home = tmp_path / ".hermes"
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    shutil.copytree(Path(os.environ["CODEX_LB_PLUGIN_DIR"]), home / "plugins/codex-lb")
+    providers = {name: {"models": {fast: {}, large: {}}}}  # from the README
+    (home / "config.yaml").write_text(json.dumps({"plugins": {"enabled": ["codex-lb"]}, "providers": providers}))
+    monkeypatch.setenv("CODEX_LB_NATIVE_API_KEY", "dummy-native-key-0001")
+    monkeypatch.setenv("CODEX_LB_NATIVE_BASE_URL", URL)
+
+    route = resolve_runtime_provider(requested=name)  # that entry doesn't replace the provider
+    assert (route["provider"], route["base_url"], route["api_key"]) == (name, URL, "dummy-native-key-0001")
+    profile = get_provider_profile(name)
+    # Desktop finds the switches by these ids, next to the base id.
+    assert models.merge_profile_catalog(name, profile, [base, "other"]) == [base, fast, large, "other"]
+    assert all(_config_declares_model(model, name, URL, providers, None) for model in (fast, large))
+    # Typing a bare id in another provider's session must not land here, and nothing defaults to a variant.
+    assert models.static_catalog(name) == []
+
+    thresholds = {f"{name}:{base}": 0.27, f"{name}:{large}": 0.85}
+    window = {model: get_model_context_length(model, base_url=URL, provider=name) for model in (fast, large)}
+    trigger = {m: round(size * resolve_model_threshold(m, thresholds, 0.5, name)) for m, size in window.items()}
+    assert trigger == {fast: 243_000, large: 765_000}
+    assert resolve_model_threshold(base, thresholds, 0.5, name) == 0.27
+
+    # Main turns: Hermes chooses the reasoning field before the plugin restores the real id.
+    from agent.transports.codex import ResponsesApiTransport
+
+    def reasoning(model, config):
+        kwargs = ResponsesApiTransport().build_kwargs(
+            model, [{"role": "user", "content": "hi"}], [], provider=name, base_url=URL, reasoning_config=config
+        )
+        return kwargs.get("reasoning")
+
+    assert reasoning(base, {"enabled": True, "effort": "max"})["effort"] == "max"
+    for config in ({"enabled": True, "effort": "max"}, {"enabled": False}, None):
+        assert reasoning(fast, config) == reasoning(large, config) == reasoning(base, config)
+
+    # Titles, compaction summaries and image descriptions take the model id and reasoning from this hook.
+    def extras(model, reasoning=None):
+        return profile.build_api_kwargs_extras(reasoning_config=reasoning, model=model, base_url=URL)
+
+    assert extras(fast) == extras(large) == ({}, {"model": base})
+    assert extras(base) == extras("gpt-x-fast") == ({}, {})
+    for given, sent in (
+        ({"effort": "high"}, {"enabled": True, "effort": "high"}),
+        ({"enabled": True}, {"enabled": True, "effort": "medium"}),
+        ({"enabled": False}, {"enabled": False}),
+    ):
+        assert extras(base, given) == ({"reasoning": sent}, {})

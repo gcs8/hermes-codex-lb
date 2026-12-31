@@ -78,6 +78,55 @@ def test_fast_on_adds_priority_only_for_codex_lb(plugin):
     )
 
 
+def test_picker_fast_id_becomes_the_real_model_at_the_priority_tier(plugin):
+    def send(request, provider="codex-lb-native", url="http://native.test/v1"):
+        out = plugin.mod._on_native_fast(request=request, provider=provider, base_url=url, session_id="s1")
+        return out and out["request"]
+
+    fast = {**_request(), "model": "gpt-6.3-astra-fast", "prompt_cache_key": "pck_a"}
+    assert send(fast) == {**fast, "model": "gpt-6.3-astra", "service_tier": "priority"}
+    assert fast["model"] == "gpt-6.3-astra-fast"  # a copy, not an edit
+    assert send({**fast, "service_tier": "flex"})["service_tier"] == "flex"
+    assert "service_tier" not in send({**fast, "extra_body": {"service_tier": "flex"}})
+    for model in ("gpt-6.3-astra", "gpt-6.3-astra-900k", "gpt-x-fast", None, ["gpt-6.3-astra-fast"]):
+        assert send({**fast, "model": model}) is None
+    assert send(fast, provider="openai-codex") is None and send(None) is None
+    assert send(fast, provider="custom", url=BASE) == send(fast)  # a subagent pointed at the gateway by URL
+
+    # It has to run first: the next one sees the tier and still splits subagent cache keys.
+    ctx = Mock()
+    plugin.mod.register(ctx)
+    chain = [call.args[1] for call in ctx.register_middleware.call_args_list if call.args[0] == "llm_request"]
+    assert chain == [plugin.mod._on_native_fast, plugin.mod._on_llm_request]
+    child = plugin.mod._on_llm_request(send(fast), BASE, "child", platform="subagent", provider="codex-lb-native")
+    assert child["request"]["model"] == "gpt-6.3-astra" and child["request"]["service_tier"] == "priority"
+    assert child["request"]["prompt_cache_key"] == plugin.core.subagent_cache_key("pck_a", "child")
+
+    plugin.cfg["image_retention"] = "turn"
+    images = send({**fast, "input": [*_image_history(), _user("second")]})
+    assert _sent_images(plugin, images["input"], request=images) == []
+
+
+def test_lbfast_reports_the_pickers_fast_switch(plugin):
+    def status():
+        return plugin.mod._lbfast("status", session_id="s1")
+
+    unknown = "codex-lb fast mode: off\nIf this new session's model ends in -fast"
+    assert status().startswith(unknown)
+    with closing(sqlite3.connect(Path(os.environ["HERMES_HOME"]) / "state.db")) as conn, conn:
+        conn.execute("CREATE TABLE sessions (id TEXT, billing_provider TEXT, model TEXT)")
+        conn.execute("INSERT INTO sessions VALUES ('s1', NULL, 'gpt-6.3-astra-fast')")
+    assert status().startswith(unknown)  # a row without its provider says nothing yet
+    with closing(sqlite3.connect(Path(os.environ["HERMES_HOME"]) / "state.db")) as conn, conn:
+        conn.execute("UPDATE sessions SET billing_provider = 'codex-lb-native'")
+    assert status().startswith("codex-lb fast mode: on (Fast switch in the model picker)\n/lbfast: off, unused")
+    assert "Fast stays on" in plugin.mod._lbfast("off", session_id="s1")
+    for provider, model in (("codex-lb-native", "gpt-6.3-astra"), ("other", "gpt-6.3-astra-fast")):
+        with closing(sqlite3.connect(Path(os.environ["HERMES_HOME"]) / "state.db")) as conn, conn:
+            conn.execute("UPDATE sessions SET billing_provider = ?, model = ?", (provider, model))
+        assert status().splitlines()[0] == "codex-lb fast mode: off" and "-fast" not in status()
+
+
 def test_existing_tier_is_respected(plugin):
     plugin.core.set_fast("s1", "on")
     req = {**_request(), "service_tier": "flex"}
@@ -1725,6 +1774,7 @@ def test_register_wires_middleware_and_command(plugin):
 
     plugin.mod.register(_Ctx())
     assert middleware == [
+        ("llm_request", plugin.mod._on_native_fast),
         ("llm_request", plugin.mod._on_llm_request),
         ("llm_execution", plugin.mod._on_llm_execution),
     ]

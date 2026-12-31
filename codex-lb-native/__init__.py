@@ -61,6 +61,12 @@ def _pool_windows(reply: Any) -> tuple[UsageWindow, ...]:
     return tuple(UsageWindow(label=label, used_percent=100.0 - value) for label, value in left)
 
 
+MODEL = "gpt-6.3-astra"
+# Not real models: Hermes Desktop folds these ids into MODEL's row as its Fast and 900K switches.
+# There is no "-900k-fast": Desktop has no switch for it, so the two can't be on together.
+FAST, LARGE = f"{MODEL}-fast", f"{MODEL}-900k"
+
+
 def native(services: ModelServices) -> ProviderProfile:
     class Native(ProviderProfile):
         def prepare_pool_entry(self, entry: Any, api_key: str) -> str:
@@ -99,6 +105,28 @@ def native(services: ModelServices) -> ProviderProfile:
             return AccountUsage(provider=self.name, title=_POOL_TITLE, fetched_at=time.time(), windows=windows,
                                 unavailable_reason=reason)
 
+        def get_model_context_length(self, model: str) -> int | None:
+            # Hermes doesn't read model_capabilities for this. MODEL keeps the window it already had.
+            return 900_000 if model in (FAST, LARGE) else None
+
+        def supported_reasoning_efforts(self, model: str | None) -> tuple[str, ...] | None:
+            # Hermes picks these by model id before the plugin restores the real one. It doesn't know FAST,
+            # and would lower "max".
+            from agent.reasoning_effort import codex_supported_efforts
+
+            return codex_supported_efforts(MODEL) if model == FAST else None
+
+        def build_api_kwargs_extras(
+            self, *, reasoning_config: dict[str, Any] | None = None, **context: Any
+        ) -> tuple[dict[str, Any], dict[str, Any]]:
+            # Titles, compaction summaries and image descriptions skip the plugin's middleware, and Hermes
+            # doesn't always strip "-900k" there, so the real id goes in here. Overriding this
+            # hook turns off Hermes' own reasoning field: add it back.
+            from agent.reasoning_effort import generic_nested_reasoning
+
+            real = {"model": MODEL} if context.get("model") in (FAST, LARGE) else {}
+            return generic_nested_reasoning(reasoning_config), real
+
     return Native(
         name="codex-lb-native",
         display_name="codex-lb (native)",
@@ -108,15 +136,16 @@ def native(services: ModelServices) -> ProviderProfile:
         base_url=NO_URL,
         # A key in the environment must not make this the automatic or auxiliary provider.
         ambient_credentials=True,
-        fallback_models=("gpt-6.3-astra",),
+        fallback_models=(MODEL, FAST, LARGE),
         # Exact ids only: other models keep Hermes' own metadata.
         model_capabilities={
-            "gpt-6.3-astra": {
+            model: {
                 "context_window": 900_000,
                 "supports_tools": True,
                 "supports_vision": True,
                 "supports_reasoning": True,
             }
+            for model in (MODEL, FAST, LARGE)
         },
     )
 
