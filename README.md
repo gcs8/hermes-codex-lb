@@ -40,6 +40,7 @@ Then in Hermes Desktop, **Settings → Plugins → codex-lb**:
 | codex-lb base URLs | The `/v1` URL(s) your Hermes provider uses for codex-lb, e.g. `http://codex-lb.example:2455/v1`. Middleware matches all listed URLs; `base_urls[0]` is used for management API calls (`/v1/usage`, `/v1/reset-credit`). |
 | Default fast mode | `off` (default), `on` or `auto` for sessions that haven't used `/lbfast`. |
 | Subagent cache keys | `separate` (default) or `shared`. See below. |
+| Images from earlier turns | `history` (default) or `turn`. Only for `codex-lb-native`. [See below](#optional-leave-out-images-from-earlier-turns). |
 | Access mode | `read_only` (default) or `read_write`. |
 | codex-lb API key | A codex-lb proxy API key, stored as `CODEX_LB_PLUGIN_API_KEY`. |
 
@@ -95,7 +96,45 @@ can save that combination. If it's already your default:
    URL or absent.
 3. Start a new session and select `codex-lb-native` with `--session` as above.
 
-Other limits:
+### Optional: leave out images from earlier turns
+
+In our tests on Dec 30, 2026, requests that contained a PNG reported 0 cached tokens, and so did every
+later text message while the PNG was still in the chat. Set **Images from earlier turns** to `turn`
+to leave old images out of later requests. That lets text prompts reuse a cached prefix again when
+the provider supports it. It doesn't guarantee a cache hit or lower latency.
+
+- **Sent unchanged:** images in your latest message, and images that tools return while Hermes works on
+  it. All text, attachment paths and tool calls stay too, in the same order.
+- **Left out:** images from earlier messages and tool results. A short note takes each one's place. It
+  tells the model to open your local attachment again with `vision_analyze`, or to ask you for it.
+- **Not touched:** your saved chat, your files, other providers (even on the same URL), and any
+  request where the plugin can't be sure when your turn began. That usually includes the rest of a turn
+  after Hermes compacts the chat, changes or drops an earlier image, or after the plugin restarts.
+
+**To send every image again for one turn,** start your message with `[keep-images]`, followed by a
+space or a new line. It covers that message and the tool calls it leads to, not the next message or a
+turn Hermes starts by itself. Send it in a new message, not a mid-turn steer or correction.
+The plugin recognizes Hermes 1.1.2 timestamps and the usual model-switch notes. A sender name,
+a joined background notice, or a note that a model override ended or was cleared can hide the
+marker. If that happens, send it again as a separate message.
+
+What to expect:
+
+- `[keep-images]` can only send what Hermes still has in the chat. After a restart that is at
+  most the newest few images (`vision.replay_recent_images`, default 3), and it was none when we tested an
+  image attached through the Desktop gateway. Compaction can remove images too.
+- Opening an image again needs the `vision_analyze` tool and the attachment's file. Hermes 1.1.2 deletes
+  files in its media cache after about 24 hours, even if the chat still shows the path. This
+  setting doesn't change how long Hermes keeps files. If the file is gone, attach the image again.
+- The note doesn't suggest opening web addresses. For an image that came from a link or a tool, such as a
+  screenshot, use `[keep-images]` or get the image again.
+- The model may answer from what it said about an image earlier. If the pixels matter, use `[keep-images]`.
+- If Hermes starts a turn by itself, for example when a background task finishes, images from your last
+  message are kept. A plugin or scheduled message that looks like ordinary text counts as a new message.
+- `/btw`-style side questions count as a new message. The final summary Hermes asks for when it hits
+  its step limit doesn't pass through plugins, so it includes all images.
+
+### Other limits
 
 - **No URL set:** Hermes reports missing credentials before sending a model request. If a key is passed directly,
   for example with `--api-key`, Hermes skips that check and tries
@@ -122,6 +161,8 @@ Other limits:
   subscription quota.
 - **Cache keys:** replaces `prompt_cache_key` on subagent requests bound for those URLs, unless
   you set `shared`.
+- **Images:** with `image_retention: turn`, replaces images from earlier turns with a short note in
+  `codex-lb-native` requests. It reads and writes no files for this and doesn't log image contents.
 - **Writes upstream:** redeeming a reset credit (`POST /v1/reset-credit`), only in
   `read_write` mode and only after you confirm in the dialog. Redeems are logged locally.
 - **Local storage:** `plugin-data/codex-lb/state.db` in your Hermes profile: per-session fast

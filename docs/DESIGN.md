@@ -24,6 +24,7 @@ The plugin uses these interfaces without patching Hermes core (catalog rule 9).
 |---|---|---|
 | Add `service_tier: priority` to codex-lb requests | `ctx.register_middleware("llm_request", ...)` | Receives `request`, `provider`, `base_url`, `session_id`; returns `{"request": {...}}`. Only touches requests whose `base_url` matches a configured codex-lb URL. |
 | Give each subagent its own cache key | same `llm_request` middleware | Acts when `platform` is `subagent`. The key is a hash of the shared key and the subagent's session ID, so it stays the same for the subagent's whole session. |
+| Leave out images from earlier turns | same `llm_request` middleware | Acts when `image_retention` is `turn`, `provider` is `codex-lb-native` and `api_mode` is `codex_responses`. Keeps one small in-memory entry per turn; see Behaviour notes. |
 | Read the tier the response reported | `ctx.register_middleware("llm_execution", ...)` | Wraps the provider call; reads `service_tier` off the returned response. The `post_api_request` hook payload doesn't carry the reported tier (raw usage is stripped), so the execution wrapper is the public way to see it. Verified on v0.22.0: docs/probes/. |
 | Per-session switch | `ctx.register_command("lbfast", ...)` | `/lbfast on\|off\|auto\|status`. Under turn isolation the command runs in the parent process and requests run in the compute-host child, so state lives in `plugin_db("codex-lb", "state.db")` (SQLite) keyed by the active session ID. |
 | Usage numbers | codex-lb `GET /v1/usage` with a proxy API key | Totals, credit limits, primary/secondary pool windows (queried against `base_urls[0]`). |
@@ -99,6 +100,7 @@ plugins:
         base_urls: ["http://codex-lb.example:2455/v1"]   # which providers count as codex-lb
         default_fast: off        # off | on | auto
         subagent_cache_keys: separate  # separate | shared
+        image_retention: history  # history | turn (codex-lb-native only)
         mode: read_only          # read_only | read_write
 ```
 
@@ -118,6 +120,17 @@ Hermes's provider `key_cmd`, `.env` or `auth.json`.
   never calls a reported `default` a downgrade (#17, #12).
 - **Prompt caching.** `service_tier` is a per-request parameter; it doesn't change
   the prompt prefix, so toggling it shouldn't break the cache.
+- **Where a turn starts.** Hermes adds steers, nudges and corrections to a turn as user messages,
+  and marks them only in its own history, not in the request. Counting model replies doesn't work
+  either, because a reasoning-only reply can leave no trace. On a turn's first call the last user
+  message is the user's own, apart from corrections and notices that are recognised by their text. The
+  plugin records that message's index and text length, one salted hash of its text and of the images up to
+  it (position, message type and role, tool call ID, and image URL or file ID), and whether it asked for
+  `[keep-images]`. It keeps this under the `turn_id` and
+  `task_id`, in memory only and for at most 256 turns. (Side questions in one turn share a `turn_id`.)
+  Later calls must match that hash at the same index. If they don't, or there is no record, the request
+  goes out unchanged. So an image is only left out if the turn's first call already had it in the same
+  place. Checked against Hermes 1.1.2.
 - **Unattended runs.** No prompts, no blocking calls on the request path. Usage
   polling runs off the request path and fails quietly.
 
