@@ -60,6 +60,30 @@ _MAX_TURN_WINDOW_ROWS = 10_000
 _ENV_REF_RE = re.compile(r"\$\{([^}]+)\}")
 _NON_ENV_SOURCE_RE = re.compile(r"^[a-z][a-z0-9_-]*:")
 _ACTIVE_CFG: contextvars.ContextVar[Mapping[str, Any] | None] = contextvars.ContextVar("codex_lb_cfg", default=None)
+NATIVE_PROVIDER = "codex-lb-native"
+OMITTED_IMAGE = (
+    "[An earlier image was here and is not included in this request. If the user's message lists it as a local "
+    "attachment, vision_analyze can open that path. Otherwise ask the user to start a message with [keep-images] "
+    "or to attach the image again.]"
+)
+# What Hermes puts before the user's own words: gateway timestamps and model-switch notes.
+_ADDED_BEFORE_RE = re.compile(
+    r"(?:\s*\[(?:(?:[A-Z][a-z]{2} )?\d{4}-\d{2}-\d{2}[T ][^\]\n]+\]"
+    r"|Note: model was just switched from [^\n]*? Adjust your self-identification accordingly\.\]"
+    r"|System: The active model for this chat has changed to [^\n]*? what model/provider is active\.\]))*\s*"
+)
+_KEEP_IMAGES_RE = re.compile(r"\[keep-images\](?:\s|\Z)")
+_CORRECTION = "[Context from the interrupted assistant response]"
+# Other user-role text Hermes writes itself that can be the last user message on a turn's first call.
+_HERMES_TEXT_RE = re.compile(
+    r"\[(?:OUT-OF-BAND USER MESSAGE|ASYNC DELEGATION|System(?: note)?:|Background process "
+    r"|IMPORTANT: (?:Background process |Shell hook wake|\d+ background ))"
+)
+_TURN_STARTS_MAX = 256
+_turn_starts_lock = threading.Lock()
+# (turn_id, task_id) -> index, text length and salted hash of the user message that began the turn, and whether
+# it asked for [keep-images]. A turn's calls share one process; side questions share a turn_id but not a task_id.
+_turn_starts: collections.OrderedDict[tuple[str, Any], tuple[int, int, int, bool]] = collections.OrderedDict()
 _redeem_lock = threading.Lock()
 _redeem_in_flight: set[tuple[Any, str, str]] = set()
 
@@ -325,6 +349,91 @@ def subagent_cache_key(shared_key: Any, session_id: Any) -> str | None:
     if not (isinstance(shared_key, str) and shared_key and isinstance(session_id, str) and session_id):
         return None
     return "pck_" + hashlib.sha256(f"{shared_key}|{session_id}".encode("utf-8", "surrogatepass")).hexdigest()[:24]
+
+
+def image_retention(cfg: Mapping[str, Any] | None = None) -> str:
+    value = _current_settings(cfg).get("image_retention")
+    return "turn" if isinstance(value, str) and value.strip().lower() == "turn" else "history"
+
+
+def _user_message(item: Mapping[str, Any]) -> tuple[str, Any] | None:
+    """The text the user wrote and the first image or other attachment, or None for any other item."""
+    if item.get("role") != "user" or item.get("type") not in (None, "message"):
+        return None
+    content = item.get("content")
+    parts = content if isinstance(content, list) else [{"type": "input_text", "text": content}]
+    texts = [part["text"] for part in parts if isinstance(part, Mapping) and isinstance(part.get("text"), str)]
+    attachment = next((p for p in parts if isinstance(p, Mapping) and p.get("type") != "input_text"), None)
+    return _ADDED_BEFORE_RE.sub("", "\n".join(texts), count=1), attachment
+
+
+def _turn_start(items: list[dict[str, Any]], api_call_count: int, key: tuple[str, Any]) -> tuple[int, bool] | None:
+    """Index of the user message that began the turn and whether it asked for [keep-images], or None if unknown.
+
+    Hermes adds steers, nudges and corrections as user messages mid-turn and the wire doesn't mark them,
+    so only the turn's first call shows which message is the user's. Later calls append to that history;
+    if the message is no longer where it was, Hermes rewrote the history and the start is unknown.
+    """
+    with _turn_starts_lock:
+        start = _turn_starts.get(key)
+        if start is None:
+            if api_call_count != 1:
+                return None
+            own_turn = True
+            for index in range(len(items) - 1, -1, -1):
+                if (message := _user_message(items[index])) is None:
+                    continue
+                text, attachment = message
+                if _HERMES_TEXT_RE.match(text):
+                    own_turn = False  # Hermes began this turn: the user's last [keep-images] is over
+                elif (text or attachment) and not text.startswith(_CORRECTION):
+                    keep = own_turn and _KEEP_IMAGES_RE.match(text) is not None
+                    start = (index, len(text), hash(text or str(attachment)), keep)
+                    break
+            else:
+                return None
+        _turn_starts[key] = start
+        _turn_starts.move_to_end(key)
+        if len(_turn_starts) > _TURN_STARTS_MAX:
+            _turn_starts.popitem(last=False)
+    index, length, digest, keep = start
+    if index >= len(items) or (message := _user_message(items[index])) is None:
+        return None
+    # Hermes can append a reminder to the message for one request, so compare only the original length.
+    return (index, keep) if hash(message[0][:length] or str(message[1])) == digest else None
+
+
+def omit_earlier_images(
+    request: Mapping[str, Any], api_call_count: Any, turn_id: Any, task_id: Any = None
+) -> list[dict[str, Any]] | None:
+    """A copy of the request's input without images from before the current turn, or None to send it as it is."""
+    items, extra = request.get("input"), request.get("extra_body") or {}
+    if type(api_call_count) is not int or api_call_count < 1 or not isinstance(extra, Mapping):
+        return None
+    if not isinstance(items, list) or not all(isinstance(item, dict) for item in items):
+        return None
+    # Only a request that carries its whole history can be split into turns.
+    partial = ("previous_response_id", "conversation")
+    if "input" in extra or any(source.get(key) for source in (request, extra) for key in partial):
+        return None
+    if not isinstance(turn_id, str) or not turn_id:
+        return None
+    found = _turn_start(items, api_call_count, (turn_id, task_id))
+    if found is None or found[1]:
+        return None
+    start = found[0]
+    result, omitted = list(items), False
+    for index, item in enumerate(items[:start]):
+        field = "output" if item.get("type") == "function_call_output" else "content"
+        parts = item.get(field)
+        if (field == "content" and item.get("role") != "user") or not isinstance(parts, list):
+            continue
+        images = [isinstance(part, Mapping) and part.get("type") == "input_image" for part in parts]
+        if any(images):
+            note = {"type": "input_text", "text": OMITTED_IMAGE}
+            result[index] = {**item, field: [dict(note) if im else p for p, im in zip(parts, images, strict=True)]}
+            omitted = True
+    return result if omitted else None
 
 
 def default_fast(cfg: Mapping[str, Any] | None = None) -> str:

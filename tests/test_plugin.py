@@ -106,6 +106,206 @@ def test_each_subagent_gets_its_own_stable_cache_key(plugin, monkeypatch):
     assert key("child-2") is None
 
 
+PNG = {"type": "input_image", "image_url": "data:image/png;base64,AAAA", "detail": "high"}
+
+
+def _user(text, *images):
+    return {"role": "user", "content": [{"type": "input_text", "text": text}, *images] if images else text}
+
+
+def _tool_round(call_id, *images):
+    output = [{"type": "input_text", "text": f"result {call_id}"}, *images] if images else f"result {call_id}"
+    return [
+        {"type": "reasoning", "encrypted_content": "opaque", "summary": []},
+        {"type": "function_call", "call_id": call_id, "name": "vision_analyze", "arguments": "{}"},
+        {"type": "function_call_output", "call_id": call_id, "output": output},
+    ]
+
+
+def _image_history():
+    """A finished turn holding one attached and one tool image."""
+    return [
+        {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": "system"}]},
+        _user("first\n\n[Image attached at: /media/a.png]", PNG),
+        *_tool_round("call_1", PNG),
+        {"role": "assistant", "content": "done"},
+    ]
+
+
+def _image_call(plugin, items, call=1, request=None, **changes):
+    plugin.cfg.setdefault("image_retention", "turn")
+    context = {"base_url": BASE, "provider": "codex-lb-native", "api_mode": "codex_responses", "session_id": "s1"}
+    request = {**_request(), "input": items, **(request or {})}
+    return plugin.mod._on_llm_request(request, api_call_count=call, **{**context, "turn_id": "t1", **changes})
+
+
+def _sent_images(plugin, items, call=1, **changes):
+    """Indexes of the items that go out with an image."""
+    out = _image_call(plugin, items, call=call, **changes)
+    return _images(out["request"]["input"] if out else items)
+
+
+def _images(items):
+    return [i for i, item in enumerate(items) if PNG in list(item.get("content") or item.get("output") or [])]
+
+
+def test_turn_retention_omits_only_images_from_earlier_turns(plugin):
+    items = [*_image_history(), _user("second", PNG), *_tool_round("call_2", PNG)]
+    before = copy.deepcopy(items)
+    plugin.core.set_fast("s1", "on")
+    assert _sent_images(plugin, items[:7]) == [6]
+    extra = {"prompt_cache_key": "pck_shared", "store": False}
+    out = _image_call(plugin, items, call=2, request=extra, platform="subagent")["request"]
+
+    assert items == before  # the middleware edits a copy
+    sent = out["input"]
+    assert _images(sent) == [6, 9]
+    note = sent[1]["content"][1]
+    assert note["type"] == "input_text" and "vision_analyze" in note["text"]
+    for index, field in ((1, "content"), (4, "output")):
+        assert sent[index][field] == [before[index][field][0], note]
+        assert {**sent[index], field: None} == {**before[index], field: None}
+    assert [item for i, item in enumerate(sent) if i not in (1, 4)] == [
+        item for i, item in enumerate(before) if i not in (1, 4)
+    ]
+    assert out["service_tier"] == "priority" and out["prompt_cache_key"] not in (None, "pck_shared")
+    assert out["store"] is False
+
+
+@pytest.mark.parametrize(
+    ("setting", "changes"),
+    [
+        (None, {}),
+        ("history", {}),
+        (["turn"], {}),
+        ("turn", {"provider": "other"}),
+        ("turn", {"api_mode": "chat_completions"}),
+        ("turn", {"base_url": "http://elsewhere.test/v1"}),
+        ("turn", {"turn_id": None}),
+        ("turn", {"call": 2}),  # the plugin didn't see this turn start
+        ("turn", {"request": {"extra_body": {"previous_response_id": "resp_1"}}}),
+        ("turn", {"request": {"input": [*_image_history(), "unknown", _user("second")]}}),
+    ],
+)
+def test_images_are_kept_unless_turn_retention_clearly_applies(plugin, setting, changes):
+    plugin.cfg["image_retention"] = setting
+    assert _image_call(plugin, [*_image_history(), _user("second")], **changes) is None
+
+
+def test_keep_images_marker_covers_its_own_turn_only(plugin):
+    kept = [*_image_history(), _user("[keep-images] compare them")]
+    assert _image_call(plugin, kept) is None
+    assert _image_call(plugin, [*kept, *_tool_round("call_2")], call=2) is None
+    later = [*kept, {"role": "assistant", "content": "same"}, _user("thanks")]
+    assert _sent_images(plugin, later, turn_id="t2") == []
+    lookalike = [*_image_history(), _user("[keep-images]please")]
+    assert _sent_images(plugin, lookalike, turn_id="t3") == []
+
+
+@pytest.mark.parametrize(
+    ("call", "added"),
+    [
+        (2, [*_tool_round("call_2"), _user("[OUT-OF-BAND USER MESSAGE - ...]\nfaster")]),
+        (2, [{"role": "assistant", "content": "done?"}, _user("Run the checks before you finish.")]),
+        # The first reply was reasoning only and left no trace, so three calls show as one run of text.
+        (
+            4,
+            [
+                {"role": "assistant", "content": "commentary 1"},
+                {"role": "assistant", "content": "commentary 2"},
+                _user("[System: Your previous response contained only internal reasoning]"),
+            ],
+        ),
+        # Hermes doesn't count the call that a correction interrupts.
+        (
+            1,
+            [
+                {"role": "assistant", "content": "partial"},
+                _user("[Context from the interrupted assistant response]\n\nuse blue"),
+            ],
+        ),
+    ],
+    ids=["steer", "nudge", "lost-reply", "correction"],
+)
+def test_messages_hermes_adds_do_not_move_the_turn_start(plugin, call, added):
+    kept = [*_image_history(), _user("[keep-images] compare"), {"role": "assistant", "content": "same"}]
+    items = [*kept, _user("look", PNG)]
+    assert _sent_images(plugin, items) == [8]
+    assert _sent_images(plugin, [*items, *added], call=call) == [8]
+
+
+def test_a_turn_hermes_starts_keeps_the_users_last_images_but_not_the_marker(plugin):
+    items = [*_image_history(), _user("[keep-images] second", PNG)]
+    assert _sent_images(plugin, items) == [1, 4, 6]
+    items += [{"role": "assistant", "content": "started"}, _user("[IMPORTANT: Background process p1 exited]")]
+    assert _sent_images(plugin, items, turn_id="t2") == [6]
+    assert _sent_images(plugin, [*items, *_tool_round("call_2")], call=2, turn_id="t2") == [6]
+
+
+GATEWAY_SWITCH = "[Note: model was just switched from a to b via lb. Adjust your self-identification accordingly.]"
+TUI_SWITCH = (
+    "[System: The active model for this chat has changed to b via provider lb. From this point forward, use this "
+    "runtime metadata when answering questions about what model/provider is active.]"
+)
+
+
+@pytest.mark.parametrize(
+    ("texts", "keep"),
+    [
+        (["", " \n", "[Wed 2026-12-30 21:00:00 EST] ", "[keep-images] compare"], True),
+        ([f"{GATEWAY_SWITCH}\n\n[keep-images] compare"], True),
+        ([TUI_SWITCH, "[keep-images] compare"], True),
+        ([f"{GATEWAY_SWITCH}\n\ncompare"], False),
+        ([TUI_SWITCH, "compare"], False),
+        ([TUI_SWITCH], False),
+        ([], False),
+    ],
+    ids=["split-marker", "gateway-marker", "tui-marker", "gateway", "tui", "tui-image-only", "image-only"],
+)
+def test_the_users_own_message_is_found_behind_what_hermes_puts_before_it(plugin, texts, keep):
+    before = _user("look" if keep else "[keep-images] look")  # reaching back to it would give the wrong answer
+    content = [*({"type": "input_text", "text": text} for text in texts), PNG]
+    items = [*_image_history(), before, {"role": "assistant", "content": "same"}, {"role": "user", "content": content}]
+    sent = [1, 4, 8] if keep else [8]
+    assert _sent_images(plugin, items) == sent
+    # Hermes can add a reminder to the message for one request.
+    items[8] = {"role": "user", "content": [*content, {"type": "input_text", "text": "\n\nreminder"}]}
+    assert _sent_images(plugin, items, call=2) == sent
+
+
+def test_side_questions_in_one_turn_are_told_apart_by_task(plugin):
+    items = _image_history()
+    assert _sent_images(plugin, [*items, _user("why?")], turn_id="t1:side", task_id="q1") == []
+    items += _tool_round("call_2")
+    assert _sent_images(plugin, [*items, _user("how?")], turn_id="t1:side", task_id="q2") == []
+
+
+def test_back_to_back_turns_with_parallel_tool_calls(plugin):
+    first, second = _tool_round("call_a", PNG), _tool_round("call_b", PNG)
+    parallel = [*first[:2], second[1], first[2], second[2]]
+    items = [_user("one", PNG)]
+    assert _sent_images(plugin, items, turn_id="t1") == [0]
+    items += [*parallel, {"role": "assistant", "content": "next"}]
+    assert _sent_images(plugin, items, call=2, turn_id="t1") == [0, 4, 5]
+    items += [_user("one", PNG)]  # the same text again is still a new turn
+    assert _sent_images(plugin, items, turn_id="t2") == [7]
+    items += parallel
+    assert _sent_images(plugin, items, call=2, turn_id="t2") == [7, 11, 12]
+    items += [{"role": "assistant", "content": "done"}, _user("thanks")]
+    assert _sent_images(plugin, items, turn_id="t3") == []
+
+
+def test_history_rewritten_during_a_turn_is_sent_unchanged(plugin):
+    items = [*_image_history(), _user("second", PNG)]
+    assert _sent_images(plugin, items) == [6]
+    compacted = [_user("summary", PNG), *items[-1:], *_tool_round("call_2"), *_tool_round("call_3")]
+    assert _sent_images(plugin, compacted, call=3) == [0, 1]
+    # A message without text is compared by its image.
+    assert _sent_images(plugin, [*_image_history(), {"role": "user", "content": [PNG]}], turn_id="t2") == [6]
+    other = {"role": "user", "content": [{**PNG, "image_url": "data:image/png;base64,BBBB"}, PNG]}
+    assert _sent_images(plugin, [*_image_history(), other], call=2, turn_id="t2") == [1, 4, 6]
+
+
 def test_fast_state_is_per_session(plugin):
     plugin.core.set_fast("s1", "on")
     assert plugin.mod._on_llm_request(request=_request(), base_url=BASE, session_id="s2", api_call_count=1) is None

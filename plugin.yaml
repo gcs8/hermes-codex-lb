@@ -31,6 +31,12 @@ config_schema:
     default: separate
     label: "Subagent cache keys"
     description: "separate gives each subagent its own prompt cache key on codex-lb, so parallel subagents don't push each other out of the cache. shared keeps Hermes' default, one key for all subagents of a parent."
+  image_retention:
+    type: str
+    choices: [history, turn]
+    default: history
+    label: "Images from earlier turns"
+    description: "Only for codex-lb-native. history sends images as Hermes does. turn leaves images from earlier turns out of model requests, so later text can use the prompt cache again; your saved chat and files don't change. Start a message with [keep-images] to send them all for that turn."
   mode:
     type: str
     choices: [read_only, read_write]

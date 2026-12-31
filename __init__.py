@@ -3,6 +3,7 @@
 * ``llm_request`` middleware adds ``service_tier: "priority"`` to requests bound for a
   configured codex-lb base URL when the session's fast mode says so.
 * The same middleware gives each subagent its own ``prompt_cache_key`` on those URLs.
+* With ``image_retention: turn`` it also leaves earlier turns' images out of ``codex-lb-native`` requests.
 * ``llm_execution`` middleware records the tier the response was actually served at.
 * ``/lbfast on|off|auto|status`` sets the mode for the current session.
 
@@ -40,6 +41,9 @@ def _on_llm_request(
     api_call_count: Any = None,
     turn_id: Any = None,
     platform: Any = None,
+    provider: Any = None,
+    api_mode: Any = None,
+    task_id: Any = None,
     **_: Any,
 ) -> Any:
     if not isinstance(request, dict):
@@ -69,6 +73,15 @@ def _on_llm_request(
     if _wants_priority(request, session_id, api_call_count, turn_id, cfg):
         changes["service_tier"] = lbcore.PRIORITY
         reasons.append("fast mode on for this session")
+    try:
+        native = provider == lbcore.NATIVE_PROVIDER and api_mode == "codex_responses"
+        if native and lbcore.image_retention(cfg) == "turn":
+            items = lbcore.omit_earlier_images(request, api_call_count, turn_id, task_id)
+            if items is not None:
+                changes["input"] = items
+                reasons.append("images from earlier turns left out")
+    except Exception as exc:  # no traceback: the request holds the images
+        log.debug("Could not check for earlier images: %s", type(exc).__name__)
     if not changes:
         return None
     return {"request": {**request, **changes}, "source": _SOURCE, "reason": "; ".join(reasons)}
