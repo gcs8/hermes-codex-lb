@@ -207,6 +207,33 @@ def _images(items):
     return [i for i, item in enumerate(items) if PNG in list(item.get("content") or item.get("output") or [])]
 
 
+def test_native_affinity_links_text_and_images_but_not_other_chats(plugin, monkeypatch):
+    from hermes_cli import config
+
+    client = {}
+    monkeypatch.setattr(config, "load_config_readonly", lambda: {"model": client})
+    monkeypatch.setattr(config, "get_custom_provider_extra_headers", lambda url, config: {}, raising=False)
+    assert _image_call(plugin, [_user("first")]) is None
+    plugin.cfg["native_session_affinity"] = True
+    first = _image_call(plugin, [_user("first")])["request"]["extra_headers"]["session-id"]
+    items = [_user("second", PNG)]
+    null_headers = _image_call(plugin, items, request={"extra_headers": None})
+    assert null_headers["request"]["extra_headers"]["session-id"] == first
+    extra = {"x-trace": "abc"}
+    sent = _image_call(plugin, items, base_url=BASE + "/", request={"extra_headers": extra})["request"]
+    assert sent["extra_headers"] == {"session-id": first, "x-trace": "abc"} and "session-id" not in extra
+    other = "https://other.example/v1"
+    plugin.cfg["base_urls"].append(other)
+    assert _image_call(plugin, items, base_url=other)["request"]["extra_headers"]["session-id"] != first
+    assert _image_call(plugin, items, session_id="s2")["request"]["extra_headers"]["session-id"] != first
+    for key in ("Session-Id", "session_id", "Thread-Id"):
+        assert _image_call(plugin, items, request={"extra_headers": {key: "existing"}}) is None
+    assert _image_call(plugin, items, provider="other") is None
+    assert _image_call(plugin, items, platform="subagent") is None
+    client["default_headers"] = {"Session-Id": "configured"}
+    assert _image_call(plugin, items) is None
+
+
 def test_turn_retention_omits_only_images_from_earlier_turns(plugin):
     items = [*_image_history(), _user("second", PNG), *_tool_round("call_2", PNG)]
     before = copy.deepcopy(items)

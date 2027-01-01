@@ -14,6 +14,7 @@ Historical middleware probes for Hermes 0.22.0 are in docs/probes/.
 from __future__ import annotations
 
 import logging
+import uuid
 from collections.abc import Mapping
 from typing import Any
 
@@ -48,6 +49,20 @@ def _on_native_fast(request: Any = None, provider: Any = None, base_url: Any = N
     return {"request": {**request, **changes}, "source": _SOURCE, "reason": "Fast switch on in the model picker"}
 
 
+def _has_session_header(headers: Mapping, base_url: str) -> bool:
+    """Hermes puts configured headers on the SDK client, outside the request dict."""
+    from hermes_cli.config import get_custom_provider_extra_headers, load_config_readonly
+
+    config = load_config_readonly()
+    if type(config).__name__ == "FailedConfigRead":
+        return True
+    model = config.get("model") or {}
+    sources = (headers, model.get("default_headers"), model.get("extra_headers"),
+               get_custom_provider_extra_headers(base_url, config=config))
+    names = {"session-id", "x-codex-session-id", "x-codex-conversation-id", "thread-id", "conversation-id"}
+    return any(str(key).lower().replace("_", "-") in names for source in sources if source for key in source)
+
+
 def _on_llm_request(
     request: Any = None,
     base_url: Any = None,
@@ -65,7 +80,8 @@ def _on_llm_request(
     changes: dict[str, Any] = {}
     reasons = []
     try:
-        if not lbcore._norm_url(base_url):
+        target = lbcore._norm_url(base_url)
+        if not target:
             return None
         cfg = lbcore.settings()
         if not lbcore.is_codex_lb_url(base_url, cfg):
@@ -87,8 +103,24 @@ def _on_llm_request(
     if _wants_priority(request, session_id, api_call_count, turn_id, cfg):
         changes["service_tier"] = lbcore.PRIORITY
         reasons.append("fast mode on for this session")
+    native = provider == lbcore.NATIVE_PROVIDER and api_mode == "codex_responses"
     try:
-        native = provider == lbcore.NATIVE_PROVIDER and api_mode == "codex_responses"
+        # Give one native chat the same Codex session-id on every request, including
+        # image requests that do not travel through the relay's session bridge.
+        headers = request.get("extra_headers")
+        if headers is None:
+            headers = {}
+        if (
+            native and cfg.get("native_session_affinity") is True and platform != "subagent"
+            and isinstance(session_id, str) and session_id.strip() and isinstance(headers, Mapping)
+            and not _has_session_header(headers, base_url)
+        ):
+            tag = uuid.uuid5(uuid.NAMESPACE_URL, f"codex-lb-native:{target}\n{session_id}")
+            changes["extra_headers"] = {**headers, "session-id": str(tag)}
+            reasons.append("native session affinity")
+    except Exception as exc:
+        log.debug("Could not set native session affinity: %s", type(exc).__name__)
+    try:
         if native and lbcore.image_retention(cfg) == "turn":
             items = lbcore.omit_earlier_images(request, api_call_count, turn_id, task_id)
             if items is not None:
