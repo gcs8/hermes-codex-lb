@@ -31,6 +31,11 @@ config_schema:
     default: separate
     label: "Subagent cache keys"
     description: "separate gives each subagent its own prompt cache key on codex-lb, so parallel subagents don't push each other out of the cache. shared keeps Hermes' default, one key for all subagents of a parent."
+  native_session_affinity:
+    type: bool
+    default: false
+    label: "Native session affinity"
+    description: "Send a stable, opaque session-id per chat to configured codex-lb-native gateways. This can help reuse cached input across image and text requests. Does not change image retention or subagent requests."
   image_retention:
     type: str
     choices: [history, turn]

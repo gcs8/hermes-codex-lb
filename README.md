@@ -40,6 +40,7 @@ Then in Hermes Desktop, **Settings → Plugins → codex-lb**:
 | codex-lb base URLs | The `/v1` URL(s) your Hermes provider uses for codex-lb, e.g. `http://codex-lb.example:2455/v1`. Middleware matches all listed URLs; `base_urls[0]` is used for management API calls (`/v1/usage`, `/v1/reset-credit`). |
 | Default fast mode | `off` (default), `on` or `auto` for sessions that haven't used `/lbfast`. |
 | Subagent cache keys | `separate` (default) or `shared`. See below. |
+| Native session affinity | Off by default. Turn on for `codex-lb-native` to help the gateway reuse a cached prefix across text and image requests. |
 | Images from earlier turns | `history` (default) or `turn`. Only for `codex-lb-native`. [See below](#optional-leave-out-images-from-earlier-turns). |
 | Access mode | `read_only` (default) or `read_write`. |
 | codex-lb API key | A codex-lb proxy API key, stored as `CODEX_LB_PLUGIN_API_KEY`. |
@@ -200,6 +201,13 @@ What to expect:
   `base_urls`, only while fast mode is on for that session, and to `codex-lb-native` requests while the
   model picker's Fast switch is on. The priority tier uses more of your
   subscription quota.
+- **Native session affinity:** `native_session_affinity: true` sends a stable `session-id` on
+  text and image requests to configured `codex-lb-native` URLs. The UUID derives from the gateway URL
+  and Hermes session ID. Requests sharing a session ID share this tag. A new ID starts a new session.
+  The plugin defers to session and thread headers on the request or in the current Hermes config.
+  Restart clients after changing those defaults. The relay can pin a session more strictly than a
+  prompt cache key, which may limit failover. Cache hits are not guaranteed. This setting does not
+  change image retention, subagent requests or the service tier.
 - **Cache keys:** replaces `prompt_cache_key` on subagent requests bound for those URLs, unless
   you set `shared`.
 - **Images:** with `image_retention: turn`, replaces images from earlier turns with a short note in
