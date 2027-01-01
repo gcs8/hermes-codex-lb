@@ -1,6 +1,6 @@
 """codex-lb as its own Hermes inference provider, used only when it's selected by name."""
 
-import hashlib
+import hmac
 import http.client
 import json
 import os
@@ -141,8 +141,9 @@ def _configured(services: ModelServices) -> tuple[str, str] | None:
 
 
 def _route(url: str, key: str) -> str:
-    """A fingerprint of one gateway and key. The saved list carries it, so it's never used for another."""
-    return hashlib.sha256(f"{url}\n{key}".encode("utf-8", "surrogatepass")).hexdigest()
+    """Bind the saved catalog to the gateway and API key without storing either."""
+    message = b"hermes-codex-lb:catalog:v1\0" + url.encode("utf-8", "surrogatepass")
+    return hmac.digest(key.encode("utf-8", "surrogatepass"), message, "sha256").hex()
 
 
 def _catalog_path() -> Path:

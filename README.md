@@ -249,7 +249,7 @@ What to expect:
 - **Local storage:** `plugin-data/codex-lb/state.db` in your Hermes profile: per-session fast
   mode, reported-tier counts and the redeem log. No prompts or responses are stored.
   `cache/codex-lb-native-models.json`: model ids, context sizes, image support, efforts and tiers from the gateway,
-  with a SHA-256 fingerprint of its URL and key, not the values.
+  with an HMAC-SHA256 tag of the gateway URL, keyed by the API key. Neither value is stored in the catalog.
 - **Read-only is enforced by codex-lb only on gcs8/codex-lb.** There, a key without
   "Allow reset-credit redemption" cannot redeem (gcs8/codex-lb#2 shipped 2026-10-16).
   Upstream codex-lb lets any key that can read usage also redeem, so against upstream use a
