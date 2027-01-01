@@ -467,3 +467,77 @@ def test_picker_variants_switch_validate_and_leave_side_calls_as_they_were(tmp_p
         ({"enabled": False}, {"enabled": False}),
     ):
         assert extras(base, given) == ({"reasoning": sent}, {})
+
+
+def test_gateway_model_list_decides_what_each_model_can_do(tmp_path, monkeypatch, usage_server):
+    """Without this, images are dropped, "max" is lowered and ids the gateway doesn't have are offered."""
+    monkeypatch.setenv("HERMES_DISABLE_LAZY_INSTALLS", "1")
+    from agent.image_routing import decide_image_input_mode
+    from agent.media_input import decide_media_input_mode
+    from agent.model_metadata import get_model_context_length
+    from agent.transports.codex import ResponsesApiTransport
+    from hermes_cli.models import probe_profile_catalog
+    from providers import get_provider_profile
+
+    url, state = usage_server
+    name, key = "codex-lb-native", "dummy-catalog-key-0001"
+    home = tmp_path / ".hermes"
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    shutil.copytree(Path(os.environ["CODEX_LB_PLUGIN_DIR"]), home / "plugins/codex-lb")
+    switches = ("gpt-6.3-astra-fast", "gpt-6.2-sol-fast", "gpt-6.2-sol-ultrafast", "gpt-6.1-sol-fast")
+    config = {
+        "plugins": {"enabled": ["codex-lb"]},
+        "providers": {name: {"models": {**{model: {} for model in switches}, "gpt-9": {"supports_audio": True}}}},
+    }
+    (home / "config.yaml").write_text(json.dumps(config))
+
+    def row(model, inputs, window, efforts, tiers=()):
+        return {"id": model, "supports_reasoning": bool(efforts), "metadata": {
+            "input_modalities": inputs, "context_window": window, "service_tiers": [{"id": tier} for tier in tiers],
+            "supported_reasoning_levels": [{"effort": effort} for effort in efforts]}}
+
+    def sent(model, effort):
+        kwargs = ResponsesApiTransport().build_kwargs(
+            model, [{"role": "user", "content": "hi"}], [], provider=name, base_url=url,
+            reasoning_config={"enabled": True, "effort": effort})
+        return (kwargs.get("reasoning") or {}).get("effort")
+
+    levels = ["low", "high", "xhigh", "max", "ultra", "persistent"]
+    state["body"] = json.dumps({"data": [
+        row("gpt-6.2-sol", ["text", "image"], 500_000, levels, ("priority", "ultrafast")),
+        row("gpt-6.1-sol", ["text", "image"], 500_000, levels),  # no priority tier: no Fast switch
+        row("gpt-9", ["text", "image", "audio"], 640_000, ["low", "max", "later"], ("priority",)),
+        row("words-only", ["text"], 64_000, []),
+        {"id": "no-facts"},
+        "junk",
+    ]}).encode()
+    profile = get_provider_profile(name)
+    listed = ["gpt-6.2-sol", "gpt-6.2-sol-fast", "gpt-6.2-sol-ultrafast", "gpt-6.1-sol", "gpt-9", "words-only",
+              "no-facts"]
+    assert probe_profile_catalog(name, profile, key, url) == listed  # no Astra: this key doesn't have it
+
+    cfg = json.loads((home / "config.yaml").read_text())
+    images = {model: decide_image_input_mode(name, model, cfg) for model in listed}
+    assert images == {**dict.fromkeys(listed, "native"), "words-only": "text", "no-facts": "text"}
+    # Hermes takes audio support from config, not from the provider.
+    assert decide_media_input_mode("audio", name, "gpt-9", cfg, api_mode="codex_responses") == "native"
+    assert get_model_context_length("gpt-6.2-sol-ultrafast", base_url=url, provider=name) == 500_000
+    assert [sent("gpt-9", effort) for effort in ("max", "ultra", "persistent", "high")] == ["max", "max", "max", "low"]
+    assert sent("gpt-6.2-sol-fast", "max") == "max" and sent("words-only", "max") is None
+    assert sent("no-facts", "max") == "xhigh"  # nothing stated: what Hermes does by itself
+
+    # The gateway being down keeps the last list; the saved copy has neither the key nor the address.
+    state["status"] = 500
+    assert probe_profile_catalog(name, profile, key, url) == listed
+    saved = (home / "cache/codex-lb-native-models.json").read_text()
+    assert key not in saved and url not in saved
+    assert profile.fetch_models(api_key=key, base_url=profile.base_url) is None  # no gateway set: no request
+
+
+def test_both_halves_know_the_same_picker_ids(native_profile):
+    provider = sys.modules[type(native_profile).__module__]
+    lbcore = Path(os.environ["CODEX_LB_PLUGIN_DIR"], "lbcore.py").read_text()
+    scope: dict = {"PRIORITY": "priority"}
+    start = lbcore.index("NATIVE_TIER_MODELS = {")
+    exec(lbcore[start : lbcore.index("\n}\n", start) + 3], scope)  # noqa: S102 - our own source
+    assert scope["NATIVE_TIER_MODELS"] == {k: v for k, v in provider.VARIANTS.items() if v[1]}

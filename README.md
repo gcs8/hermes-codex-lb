@@ -101,19 +101,40 @@ can save that combination. If it's already your default:
    URL or absent.
 3. Start a new session and select `codex-lb-native` with `--session` as above.
 
-### Optional: Fast and 900K switches in the model picker
+### What each model can do
 
-The provider lists `gpt-6.3-astra-fast` and `gpt-6.3-astra-900k` next to `gpt-6.3-astra`. Hermes Desktop
-is built to show such ids as **Fast** and **900K** switches on the base model's row. Both are off until you
-turn them on. They aren't real models: the plugin or Hermes puts the real id back before sending.
-To let Hermes select them, and to compact at a different size with 900K on, add this to `config.yaml`:
+The provider reads the gateway's `/v1/models` each time Hermes loads the model list, and keeps the last copy in
+`cache/codex-lb-native-models.json` in your Hermes profile (model facts only, no key or address). From it Hermes
+learns which models take images and which reasoning efforts they accept. Models added to the gateway later work
+the same way. After installing or updating the plugin, choose **Refresh models** once in the model picker.
+
+- **Audio needs a config line.** Hermes reads audio support only from `config.yaml` for this provider. Without
+  `supports_audio: true`, it doesn't send a recording itself to the model. Add it only for models that list `audio`.
+- **Ultra** is sent as `max`. **Persistent** isn't available on this provider yet
+  ([NousResearch/hermes-agent#175015](https://github.com/NousResearch/hermes-agent/issues/175015)).
+
+### Optional: audio, and Fast and 900K switches in the model picker
+
+Ids ending in `-fast` and `-900k` show up in Hermes Desktop as **Fast** and **900K** switches on the base
+model's row. `gpt-6.2-sol-ultrafast` gets its own row. All are off until you pick them. They aren't real models:
+the plugin or Hermes puts the real id back before sending. An id is listed only if it's in `config.yaml` and the
+gateway lists the model with that tier. Keep the lines you want:
 
 ```yaml
 providers:
   codex-lb-native:
     models:            # only this key: no URL or API key here
-      gpt-6.3-astra-fast: {}
-      gpt-6.3-astra-900k: {}
+      gpt-6.3-astra: {supports_audio: true}
+      gpt-6.3-astra-fast: {supports_audio: true}
+      gpt-6.3-astra-900k: {supports_audio: true}
+      gpt-6.2-astra-fast: {}
+      gpt-6.2-sol-fast: {}
+      gpt-6.2-sol-ultrafast: {}   # costs far more quota than Fast
+      gpt-6.1-sol-fast: {}
+      gpt-6-astra-fast: {}
+      gpt-5.6-sol-fast: {}
+      gpt-5.6-terra-fast: {}
+      gpt-5.6-luna-fast: {}
 compression:
   model_thresholds:
     "codex-lb-native:gpt-6.3-astra": 0.27        # about 243K, also used with Fast on
@@ -121,7 +142,8 @@ compression:
 ```
 
 - **One at a time.** Fast and 900K can't both be on.
-- **Fast** asks for the priority tier on the conversation and on subagents that use its model, not on
+- **Other models** with a priority tier have no switch. Use `/lbfast on` for those.
+- **Fast** asks for the priority tier (**Ultrafast** for the `ultrafast` tier) on the conversation and on subagents that use its model, not on
   subagents set to their own model, titles, compaction summaries or image descriptions. It wins over `/lbfast off` and `auto`. After a switch,
   `/lbfast status` may show the old state until your next message.
 - **Set the effort after switching.** Hermes puts it back to your default when Fast or 900K changes.
@@ -130,8 +152,8 @@ compression:
 - **900K** only changes when Hermes compacts. Without the second threshold line it compacts like the base model.
 - **Switching** changes the model name in the system prompt, so the cached prefix isn't reused until you
   switch back. Turning Fast on or off also leaves out encrypted reasoning made under the other id.
-- **Your gateway must accept `gpt-6.3-astra-fast`.** The final summary Hermes asks for at its step limit
-  skips the plugin and sends that name. codex-lb needs
+- **Your gateway must accept the suffixed ids.** The final summary Hermes asks for at its step limit
+  skips the plugin and sends that name. For Astra 6.3, codex-lb needs
   [gcs8/codex-lb#117](https://github.com/gcs8/codex-lb/pull/117) for this, or that summary fails.
 
 ### Optional: leave out images from earlier turns

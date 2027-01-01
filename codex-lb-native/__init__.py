@@ -2,10 +2,12 @@
 
 import http.client
 import json
+import os
 import time
 import urllib.error
 import urllib.request
 from collections.abc import Mapping
+from pathlib import Path
 from typing import Any
 
 from hermes_sdk import ModelServices, Plugin
@@ -17,6 +19,7 @@ from hermes_sdk.providers import ProviderProfile
 NO_URL = "https://set-codex-lb-native-base-url.invalid/v1"
 _USAGE_TIMEOUT = 8.0  # Hermes gives this hook 10 s; time out here first, with a reason
 _MAX_USAGE_BODY = 1 << 20
+_MAX_MODELS_BODY = 8 << 20
 _POOL_TITLE = "codex-lb account pool"
 
 
@@ -27,25 +30,25 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def _get_usage(base_url: str, key: str) -> tuple[Any, str]:
-    """The parsed ``/usage`` reply and "", or None and a reason naming neither the URL nor the key."""
+def _get_json(base_url: str, key: str, path: str, timeout: float, limit: int) -> tuple[Any, str]:
+    """The parsed ``/usage`` or ``/models`` reply and "", or None and a reason naming neither the URL nor the key."""
     if not base_url.lower().startswith(("http://", "https://")):
         return None, "the base URL is not http or https"
     try:
         request = urllib.request.Request(  # noqa: S310 - scheme checked above
-            f"{base_url.rstrip('/')}/usage",
+            f"{base_url.rstrip('/')}/{path}",
             headers={"Authorization": f"Bearer {key}", "User-Agent": "hermes-codex-lb"},
         )
-        with urllib.request.build_opener(_NoRedirect()).open(request, timeout=_USAGE_TIMEOUT) as reply:
-            body = reply.read(_MAX_USAGE_BODY + 1)
-        if len(body) > _MAX_USAGE_BODY:
-            return None, "the usage reply is too large"
+        with urllib.request.build_opener(_NoRedirect()).open(request, timeout=timeout) as reply:
+            body = reply.read(limit + 1)
+        if len(body) > limit:
+            return None, f"the {path} reply is too large"
         return json.loads(body), ""
     except urllib.error.HTTPError as exc:
         exc.close()
         return None, f"codex-lb answered HTTP {exc.code}"
     except (OSError, ValueError, RecursionError, http.client.HTTPException):
-        return None, "codex-lb did not return a usage reply"
+        return None, f"codex-lb did not return a {path} reply"
 
 
 def _pool_windows(reply: Any) -> tuple[UsageWindow, ...]:
@@ -62,13 +65,160 @@ def _pool_windows(reply: Any) -> tuple[UsageWindow, ...]:
 
 
 MODEL = "gpt-6.3-astra"
-# Not real models: Hermes Desktop folds these ids into MODEL's row as its Fast and 900K switches.
-# There is no "-900k-fast": Desktop has no switch for it, so the two can't be on together.
-FAST, LARGE = f"{MODEL}-fast", f"{MODEL}-900k"
+LARGE = f"{MODEL}-900k"
+# Not real models: {id: (real model, the service tier it needs)}. Hermes Desktop folds "-fast" and "-900k" into the
+# real model's row as switches; "-ultrafast" gets its own row. Only models whose suffixed id codex-lb also accepts
+# are here, because Hermes' step-limit summary skips the plugin. lbcore.NATIVE_TIER_MODELS holds the same ids.
+VARIANTS: dict[str, tuple[str, str | None]] = {
+    **{f"{model}-fast": (model, "priority") for model in (
+        MODEL, "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-sol", "gpt-6-astra", "gpt-5.6-sol", "gpt-5.6-terra",
+        "gpt-5.6-luna")},
+    LARGE: (MODEL, None),
+    "gpt-6.2-sol-ultrafast": ("gpt-6.2-sol", "ultrafast"),
+}
+FAST = f"{MODEL}-fast"
+
+
+def _real(model: Any) -> Any:
+    return VARIANTS[model][0] if isinstance(model, str) and model in VARIANTS else model
+
+
+def _parse_models(reply: Any) -> dict[str, dict[str, Any]]:
+    """{id: facts} from codex-lb's ``/v1/models``. A fact the reply doesn't state is left out, never guessed."""
+    from hermes_cli.chat_catalog import chat_catalog_ids
+
+    rows = reply.get("data") if isinstance(reply, Mapping) else None
+    rows = [row for row in rows if isinstance(row, Mapping)] if isinstance(rows, list) else []
+    chat = {mid for mid in chat_catalog_ids([dict(row) for row in rows]) if isinstance(mid, str) and mid}
+    models: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        if not isinstance(row.get("id"), str) or row["id"] not in chat:
+            continue
+        meta = row["metadata"] if isinstance(row.get("metadata"), Mapping) else {}
+        facts: dict[str, Any] = {}
+        if type(window := meta.get("context_window")) is int and window > 0:
+            facts["context"] = window
+        if isinstance(inputs := meta.get("input_modalities"), list):
+            facts["vision"] = "image" in inputs
+        if isinstance(levels := meta.get("supported_reasoning_levels"), list):
+            efforts = [level.get("effort") for level in levels if isinstance(level, Mapping)]
+            if efforts or row.get("supports_reasoning") is False:
+                facts["efforts"] = [effort for effort in efforts if isinstance(effort, str)]
+        if isinstance(tiers := meta.get("service_tiers"), list):
+            ids = [tier.get("id") for tier in tiers if isinstance(tier, Mapping)]
+            facts["tiers"] = [tier for tier in ids if isinstance(tier, str)]
+        models[row["id"]] = facts
+    return models
+
+
+def _catalog_path() -> Path:
+    from hermes_constants import get_hermes_home
+
+    return Path(get_hermes_home()) / "cache" / "codex-lb-native-models.json"
+
+
+_catalogs: dict[Path, tuple[tuple[int, int], dict[str, dict[str, Any]]]] = {}
+
+
+def _catalog() -> dict[str, dict[str, Any]]:
+    """The model list this Hermes profile last got from the gateway; {} before the first. On disk because chats
+    run in processes that never fetch it. Called on every request, so it never uses the network."""
+    try:
+        path = _catalog_path()
+        stat = path.stat()
+        stamp = (stat.st_mtime_ns, stat.st_size)
+        if (cached := _catalogs.get(path)) is None or cached[0] != stamp:
+            models = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(models, dict) or not all(isinstance(facts, dict) for facts in models.values()):
+                return {}
+            cached = _catalogs[path] = (stamp, models)
+        return cached[1]
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_catalog(models: dict[str, dict[str, Any]]) -> None:
+    from hermes_constants import mkdir_under_hermes_home
+
+    try:
+        path = _catalog_path()
+        mkdir_under_hermes_home(path.parent)
+        part = path.with_suffix(f".{os.getpid()}.{time.monotonic_ns()}.tmp")
+        part.write_text(json.dumps(models), encoding="utf-8")
+        part.replace(path)
+    except OSError:  # the picker still gets its list; capabilities stay as they were
+        pass
+
+
+def _listed(models: dict[str, dict[str, Any]]) -> list[str]:
+    """The gateway's own ids, each followed by its switches. A switch needs its tier in the catalog and its id in
+    ``providers.codex-lb-native.models``: Hermes refuses to select an id that is in neither list."""
+    from hermes_cli.config import load_config_readonly
+
+    try:
+        declared = load_config_readonly()["providers"]["codex-lb-native"]["models"]
+        declared = set(declared) if isinstance(declared, (dict, list)) else set()
+    except (KeyError, TypeError):
+        declared = set()
+    listed = []
+    for model, facts in models.items():
+        listed.append(model)
+        listed += [
+            variant for variant, (real, tier) in VARIANTS.items()
+            if real == model and variant in declared and variant not in models
+            and (tier is None or tier in facts.get("tiers", ()))
+        ]
+    return listed
 
 
 def native(services: ModelServices) -> ProviderProfile:
     class Native(ProviderProfile):
+        # Hermes reads these two fields when it needs them, so they can follow the gateway's model list.
+        # ProviderProfile's constructor also assigns them, which the setters ignore.
+        @property
+        def fallback_models(self) -> tuple[str, ...]:
+            return tuple(_listed(_catalog())) or (MODEL, FAST, LARGE)
+
+        @fallback_models.setter
+        def fallback_models(self, _value: Any) -> None:
+            pass
+
+        @property
+        def model_capabilities(self) -> dict[str, dict[str, Any]]:
+            models = _catalog()
+            known = {  # what Astra has before the first model list
+                model: {"context_window": 900_000, "supports_tools": True, "supports_vision": True,
+                        "supports_reasoning": True}
+                for model in (MODEL, FAST, LARGE)
+            }
+            for model in (*models, *VARIANTS):
+                facts = models.get(_real(model), {})
+                found = {"context_window": self.get_model_context_length(model) or facts.get("context"),
+                         "supports_vision": facts.get("vision"),
+                         "supports_reasoning": bool(facts["efforts"]) if "efforts" in facts else None}
+                found = {name: value for name, value in found.items() if value is not None}
+                if model == MODEL:  # its window here stays as it was
+                    found.pop("context_window", None)
+                if found or model in known:
+                    known[model] = {**known.get(model, {}), **found}
+            return known
+
+        @model_capabilities.setter
+        def model_capabilities(self, _value: Any) -> None:
+            pass
+
+        def fetch_models(
+            self, *, api_key: str | None = None, base_url: str | None = None, timeout: float = 8.0
+        ) -> list[str] | None:
+            url = (base_url or "").strip().rstrip("/")
+            if not api_key or url in ("", NO_URL):
+                return None
+            models = _parse_models(_get_json(url, api_key, "models", timeout, _MAX_MODELS_BODY)[0])
+            if not models:
+                return None
+            _save_catalog(models)
+            return _listed(models)
+
         def prepare_pool_entry(self, entry: Any, api_key: str) -> str:
             url = str(getattr(entry, "base_url", None) or "").rstrip("/")
             return "" if url in ("", NO_URL) else api_key
@@ -98,7 +248,7 @@ def native(services: ModelServices) -> ProviderProfile:
                 return None
             if not key or url.rstrip("/") in ("", NO_URL):
                 return None
-            reply, reason = _get_usage(url, key)
+            reply, reason = _get_json(url, key, "usage", _USAGE_TIMEOUT, _MAX_USAGE_BODY)
             windows = _pool_windows(reply)
             if not windows:
                 reason = reason or "codex-lb reported no pool usage for this key"
@@ -106,15 +256,26 @@ def native(services: ModelServices) -> ProviderProfile:
                                 unavailable_reason=reason)
 
         def get_model_context_length(self, model: str) -> int | None:
-            # Hermes doesn't read model_capabilities for this. MODEL keeps the window it already had.
-            return 900_000 if model in (FAST, LARGE) else None
+            # Hermes doesn't read model_capabilities for this. It finds real ids' windows itself.
+            if model in (FAST, LARGE):
+                return 900_000
+            return _catalog().get(_real(model), {}).get("context") if model in VARIANTS else None
 
         def supported_reasoning_efforts(self, model: str | None) -> tuple[str, ...] | None:
-            # Hermes picks these by model id before the plugin restores the real one. It doesn't know FAST,
-            # and would lower "max".
-            from agent.reasoning_effort import codex_supported_efforts
+            # Hermes picks these by model id before the plugin restores the real one, and lowers "max" for ids
+            # it doesn't know. The gateway's list decides, except that it never mentions "none" (thinking off),
+            # and "ultra" and "persistent" are client modes, not values to send.
+            from agent.reasoning_effort import OPENAI_COMPAT_WIRE_EFFORTS, codex_supported_efforts
 
-            return codex_supported_efforts(MODEL) if model == FAST else None
+            real = _real(model)
+            known = codex_supported_efforts(real)
+            listed = _catalog().get(real, {}).get("efforts") if isinstance(real, str) else None
+            if listed is None:
+                return known if model in VARIANTS else None
+            if not listed:
+                return ()
+            levels = tuple(level for level in listed if level in OPENAI_COMPAT_WIRE_EFFORTS)
+            return (("none",) if "none" in known and "none" not in levels else ()) + levels if levels else None
 
         def build_api_kwargs_extras(
             self, *, reasoning_config: dict[str, Any] | None = None, **context: Any
@@ -124,7 +285,8 @@ def native(services: ModelServices) -> ProviderProfile:
             # hook turns off Hermes' own reasoning field: add it back.
             from agent.reasoning_effort import generic_nested_reasoning
 
-            real = {"model": MODEL} if context.get("model") in (FAST, LARGE) else {}
+            model = context.get("model")
+            real = {"model": _real(model)} if _real(model) != model else {}
             return generic_nested_reasoning(reasoning_config), real
 
     return Native(
@@ -136,17 +298,6 @@ def native(services: ModelServices) -> ProviderProfile:
         base_url=NO_URL,
         # A key in the environment must not make this the automatic or auxiliary provider.
         ambient_credentials=True,
-        fallback_models=(MODEL, FAST, LARGE),
-        # Exact ids only: other models keep Hermes' own metadata.
-        model_capabilities={
-            model: {
-                "context_window": 900_000,
-                "supports_tools": True,
-                "supports_vision": True,
-                "supports_reasoning": True,
-            }
-            for model in (MODEL, FAST, LARGE)
-        },
     )
 
 

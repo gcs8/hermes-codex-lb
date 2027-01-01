@@ -86,9 +86,12 @@ def test_picker_fast_id_becomes_the_real_model_at_the_priority_tier(plugin):
     fast = {**_request(), "model": "gpt-6.3-astra-fast", "prompt_cache_key": "pck_a"}
     assert send(fast) == {**fast, "model": "gpt-6.3-astra", "service_tier": "priority"}
     assert fast["model"] == "gpt-6.3-astra-fast"  # a copy, not an edit
+    ultra = send({**fast, "model": "gpt-6.2-sol-ultrafast"})
+    assert (ultra["model"], ultra["service_tier"]) == ("gpt-6.2-sol", "ultrafast")  # never lowered to priority
     assert send({**fast, "service_tier": "flex"})["service_tier"] == "flex"
     assert "service_tier" not in send({**fast, "extra_body": {"service_tier": "flex"}})
-    for model in ("gpt-6.3-astra", "gpt-6.3-astra-900k", "gpt-x-fast", None, ["gpt-6.3-astra-fast"]):
+    for model in ("gpt-6.3-astra", "gpt-6.3-astra-900k", "gpt-x-fast", "gpt-6.3-astra-ultrafast", None,
+                  ["gpt-6.3-astra-fast"]):
         assert send({**fast, "model": model}) is None
     assert send(fast, provider="openai-codex") is None and send(None) is None
     assert send(fast, provider="custom", url=BASE) == send(fast)  # a subagent pointed at the gateway by URL
