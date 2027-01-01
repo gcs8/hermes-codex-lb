@@ -37,12 +37,22 @@ def _wants_priority(request: dict[str, Any], session_id: Any, api_call_count: An
         return False
 
 
-def _on_native_fast(request: Any = None, provider: Any = None, base_url: Any = None, **_: Any) -> Any:
+def _on_native_fast(
+    request: Any = None, provider: Any = None, base_url: Any = None, platform: Any = None, **_: Any
+) -> Any:
     """Send a picker ``-fast`` or ``-ultrafast`` id as the real model at its tier. Runs before the rest."""
     known = lbcore.NATIVE_TIER_MODELS.get(str(request.get("model"))) if isinstance(request, dict) else None
-    # A subagent sent to the same gateway by URL inherits the id under another provider name.
-    if known is None or not (provider == lbcore.NATIVE_PROVIDER or lbcore.is_codex_lb_url(base_url)):
+    if known is None:
         return None
+    if provider != lbcore.NATIVE_PROVIDER:
+        # A subagent sent to the same gateway by URL inherits the id under another provider name.
+        # Other providers' own chats on that URL keep the id they asked for.
+        try:
+            if platform != "subagent" or not lbcore.is_codex_lb_url(base_url):
+                return None
+        except Exception:
+            log.debug("Could not read the codex-lb settings", exc_info=True)
+            return None
     base, tier = known
     changes = {"model": base}
     extra = request.get("extra_body")

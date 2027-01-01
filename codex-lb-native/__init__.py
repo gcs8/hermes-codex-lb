@@ -1,5 +1,6 @@
 """codex-lb as its own Hermes inference provider, used only when it's selected by name."""
 
+import hashlib
 import http.client
 import json
 import os
@@ -7,6 +8,7 @@ import time
 import urllib.error
 import urllib.request
 from collections.abc import Mapping
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +23,7 @@ _USAGE_TIMEOUT = 8.0  # Hermes gives this hook 10 s; time out here first, with a
 _MAX_USAGE_BODY = 1 << 20
 _MAX_MODELS_BODY = 8 << 20
 _POOL_TITLE = "codex-lb account pool"
+_HTTP_ERROR = "codex-lb answered HTTP {}"
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -46,7 +49,7 @@ def _get_json(base_url: str, key: str, path: str, timeout: float, limit: int) ->
         return json.loads(body), ""
     except urllib.error.HTTPError as exc:
         exc.close()
-        return None, f"codex-lb answered HTTP {exc.code}"
+        return None, _HTTP_ERROR.format(exc.code)
     except (OSError, ValueError, RecursionError, http.client.HTTPException):
         return None, f"codex-lb did not return a {path} reply"
 
@@ -83,32 +86,63 @@ def _real(model: Any) -> Any:
     return VARIANTS[model][0] if isinstance(model, str) and model in VARIANTS else model
 
 
-def _parse_models(reply: Any) -> dict[str, dict[str, Any]]:
-    """{id: facts} from codex-lb's ``/v1/models``. A fact the reply doesn't state is left out, never guessed."""
+def _parse_models(reply: Any) -> dict[str, dict[str, Any]] | None:
+    """{id: facts} from codex-lb's ``/v1/models``, or None if that isn't what the reply is. An empty list is an
+    answer: this key has no models. A fact the reply doesn't state is left out, never guessed."""
     from hermes_cli.chat_catalog import chat_catalog_ids
 
-    rows = reply.get("data") if isinstance(reply, Mapping) else None
-    rows = [row for row in rows if isinstance(row, Mapping)] if isinstance(rows, list) else []
-    chat = {mid for mid in chat_catalog_ids([dict(row) for row in rows]) if isinstance(mid, str) and mid}
+    data = reply.get("data") if isinstance(reply, Mapping) else None
+    rows = data if isinstance(data, list) else []
+    rows = [row for row in rows if isinstance(row, Mapping) and row.get("id") and isinstance(row["id"], str)]
+    if not rows and data != []:
+        return None
+    chat = set(chat_catalog_ids([dict(row) for row in rows]))
     models: dict[str, dict[str, Any]] = {}
     for row in rows:
-        if not isinstance(row.get("id"), str) or row["id"] not in chat:
+        if row["id"] not in chat or row["id"] in VARIANTS:  # _listed adds those, if config.yaml has them
             continue
         meta = row["metadata"] if isinstance(row.get("metadata"), Mapping) else {}
         facts: dict[str, Any] = {}
         if type(window := meta.get("context_window")) is int and window > 0:
             facts["context"] = window
-        if isinstance(inputs := meta.get("input_modalities"), list):
+        inputs = meta.get("input_modalities")
+        if isinstance(inputs, list) and any(isinstance(kind, str) for kind in inputs):
             facts["vision"] = "image" in inputs
-        if isinstance(levels := meta.get("supported_reasoning_levels"), list):
-            efforts = [level.get("effort") for level in levels if isinstance(level, Mapping)]
-            if efforts or row.get("supports_reasoning") is False:
-                facts["efforts"] = [effort for effort in efforts if isinstance(effort, str)]
+        levels = meta.get("supported_reasoning_levels")
+        levels = [level for level in levels if isinstance(level, Mapping)] if isinstance(levels, list) else []
+        efforts = [level["effort"] for level in levels if isinstance(level.get("effort"), str)]
+        if row.get("supports_reasoning") is False:
+            facts["efforts"] = []
+        elif efforts:
+            facts["efforts"] = efforts
         if isinstance(tiers := meta.get("service_tiers"), list):
             ids = [tier.get("id") for tier in tiers if isinstance(tier, Mapping)]
             facts["tiers"] = [tier for tier in ids if isinstance(tier, str)]
         models[row["id"]] = facts
     return models
+
+
+def _configured(services: ModelServices) -> tuple[str, str] | None:
+    """The gateway URL and key this profile sends requests with, or None if that can't be told from here."""
+    from hermes_cli.config import load_config_readonly
+
+    try:
+        url = (services.secrets.get("CODEX_LB_NATIVE_BASE_URL") or "").strip().rstrip("/")
+        key = (services.secrets.get("CODEX_LB_NATIVE_API_KEY") or "").strip()
+    except RuntimeError:  # no profile bound to this call
+        return None
+    if not key or url in ("", NO_URL):
+        return None
+    default = load_config_readonly().get("model")  # as the default provider, its base_url replaces the variable
+    if isinstance(default, Mapping) and default.get("provider") == "codex-lb-native":
+        if str(default.get("base_url") or url).strip().rstrip("/") != url:
+            return None
+    return url, key
+
+
+def _route(url: str, key: str) -> str:
+    """A fingerprint of one gateway and key. The saved list carries it, so it's never used for another."""
+    return hashlib.sha256(f"{url}\n{key}".encode("utf-8", "surrogatepass")).hexdigest()
 
 
 def _catalog_path() -> Path:
@@ -117,37 +151,59 @@ def _catalog_path() -> Path:
     return Path(get_hermes_home()) / "cache" / "codex-lb-native-models.json"
 
 
-_catalogs: dict[Path, tuple[tuple[int, int], dict[str, dict[str, Any]]]] = {}
+def _stamp(path: Path) -> tuple[int, int] | None:
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    return stat.st_mtime_ns, stat.st_size
 
 
-def _catalog() -> dict[str, dict[str, Any]]:
-    """The model list this Hermes profile last got from the gateway; {} before the first. On disk because chats
-    run in processes that never fetch it. Called on every request, so it never uses the network."""
+def _usable(facts: Any) -> bool:
+    return (isinstance(facts, dict) and type(facts.get("context", 0)) is int
+            and type(facts.get("vision", False)) is bool
+            and all(isinstance(facts.get(name, []), list) for name in ("efforts", "tiers")))
+
+
+# {file: (its stamp when read or written, what it holds)}. After a failed write this is newer than the file.
+_catalogs: dict[Path, tuple[tuple[int, int] | None, Any]] = {}
+
+
+def _catalog(services: ModelServices) -> dict[str, dict[str, Any]] | None:
+    """The model list the configured gateway last gave the configured key. None if there isn't one, {} if it offers
+    nothing. On disk because chats run in processes that never fetch it. Called on every request: no network."""
+    configured = _configured(services)
+    if configured is None:
+        return None
     try:
         path = _catalog_path()
-        stat = path.stat()
-        stamp = (stat.st_mtime_ns, stat.st_size)
-        if (cached := _catalogs.get(path)) is None or cached[0] != stamp:
-            models = json.loads(path.read_text(encoding="utf-8"))
-            if not isinstance(models, dict) or not all(isinstance(facts, dict) for facts in models.values()):
-                return {}
-            cached = _catalogs[path] = (stamp, models)
-        return cached[1]
-    except (OSError, ValueError):
-        return {}
+        stamp = _stamp(path)
+        if path not in _catalogs or _catalogs[path][0] != stamp:
+            _catalogs[path] = (stamp, json.loads(path.read_text(encoding="utf-8")))
+        saved = _catalogs[path][1]
+        models = saved["models"] if saved["route"] == _route(*configured) else None
+        if not isinstance(models, dict) or not all(map(_usable, models.values())):
+            return None
+        return {model: facts for model, facts in models.items() if model not in VARIANTS}
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
 
 
-def _save_catalog(models: dict[str, dict[str, Any]]) -> None:
+def _save_catalog(route: str, models: dict[str, dict[str, Any]]) -> None:
     from hermes_constants import mkdir_under_hermes_home
 
+    path, saved = _catalog_path(), {"route": route, "models": models}
+    part = path.with_suffix(f".{os.getpid()}.{time.monotonic_ns()}.tmp")
     try:
-        path = _catalog_path()
         mkdir_under_hermes_home(path.parent)
-        part = path.with_suffix(f".{os.getpid()}.{time.monotonic_ns()}.tmp")
-        part.write_text(json.dumps(models), encoding="utf-8")
+        part.write_text(json.dumps(saved), encoding="utf-8")
+        stamp = _stamp(part)
         part.replace(path)
-    except OSError:  # the picker still gets its list; capabilities stay as they were
-        pass
+    except OSError:  # this process still goes by the new list, until another one replaces the file
+        stamp = _stamp(path)
+        with suppress(OSError):
+            part.unlink(missing_ok=True)
+    _catalogs[path] = (stamp, saved)
 
 
 def _listed(models: dict[str, dict[str, Any]]) -> list[str]:
@@ -165,7 +221,7 @@ def _listed(models: dict[str, dict[str, Any]]) -> list[str]:
         listed.append(model)
         listed += [
             variant for variant, (real, tier) in VARIANTS.items()
-            if real == model and variant in declared and variant not in models
+            if real == model and variant in declared
             and (tier is None or tier in facts.get("tiers", ()))
         ]
     return listed
@@ -177,7 +233,8 @@ def native(services: ModelServices) -> ProviderProfile:
         # ProviderProfile's constructor also assigns them, which the setters ignore.
         @property
         def fallback_models(self) -> tuple[str, ...]:
-            return tuple(_listed(_catalog())) or (MODEL, FAST, LARGE)
+            models = _catalog(services)
+            return tuple(_listed({MODEL: {"tiers": ["priority"]}} if models is None else models))
 
         @fallback_models.setter
         def fallback_models(self, _value: Any) -> None:
@@ -185,15 +242,16 @@ def native(services: ModelServices) -> ProviderProfile:
 
         @property
         def model_capabilities(self) -> dict[str, dict[str, Any]]:
-            models = _catalog()
+            models = _catalog(services)
             known = {  # what Astra has before the first model list
                 model: {"context_window": 900_000, "supports_tools": True, "supports_vision": True,
                         "supports_reasoning": True}
-                for model in (MODEL, FAST, LARGE)
+                for model in (MODEL, FAST, LARGE) if models is None or MODEL in models
             }
-            for model in (*models, *VARIANTS):
-                facts = models.get(_real(model), {})
-                found = {"context_window": self.get_model_context_length(model) or facts.get("context"),
+            models = models or {}
+            for model in (*models, *(variant for variant in VARIANTS if _real(variant) in models)):
+                facts = models[_real(model)]
+                found = {"context_window": 900_000 if model in (FAST, LARGE) else facts.get("context"),
                          "supports_vision": facts.get("vision"),
                          "supports_reasoning": bool(facts["efforts"]) if "efforts" in facts else None}
                 found = {name: value for name, value in found.items() if value is not None}
@@ -210,13 +268,17 @@ def native(services: ModelServices) -> ProviderProfile:
         def fetch_models(
             self, *, api_key: str | None = None, base_url: str | None = None, timeout: float = 8.0
         ) -> list[str] | None:
-            url = (base_url or "").strip().rstrip("/")
+            url, api_key = (base_url or "").strip().rstrip("/"), (api_key or "").strip()
             if not api_key or url in ("", NO_URL):
                 return None
-            models = _parse_models(_get_json(url, api_key, "models", timeout, _MAX_MODELS_BODY)[0])
-            if not models:
+            reply, reason = _get_json(url, api_key, "models", timeout, _MAX_MODELS_BODY)
+            refused = reason in (_HTTP_ERROR.format(401), _HTTP_ERROR.format(403))
+            models = {} if refused else _parse_models(reply)
+            if models is None:  # an outage: keep the last list
                 return None
-            _save_catalog(models)
+            # Hermes adds fallback_models to this answer, so they have to agree, also when it's empty.
+            if (url, api_key) == _configured(services):
+                _save_catalog(_route(url, api_key), models)
             return _listed(models)
 
         def prepare_pool_entry(self, entry: Any, api_key: str) -> str:
@@ -256,10 +318,10 @@ def native(services: ModelServices) -> ProviderProfile:
                                 unavailable_reason=reason)
 
         def get_model_context_length(self, model: str) -> int | None:
-            # Hermes doesn't read model_capabilities for this. It finds real ids' windows itself.
+            # Hermes doesn't read model_capabilities for this. It finds Astra's window itself.
             if model in (FAST, LARGE):
                 return 900_000
-            return _catalog().get(_real(model), {}).get("context") if model in VARIANTS else None
+            return None if model == MODEL else (_catalog(services) or {}).get(_real(model), {}).get("context")
 
         def supported_reasoning_efforts(self, model: str | None) -> tuple[str, ...] | None:
             # Hermes picks these by model id before the plugin restores the real one, and lowers "max" for ids
@@ -269,7 +331,7 @@ def native(services: ModelServices) -> ProviderProfile:
 
             real = _real(model)
             known = codex_supported_efforts(real)
-            listed = _catalog().get(real, {}).get("efforts") if isinstance(real, str) else None
+            listed = (_catalog(services) or {}).get(real, {}).get("efforts") if isinstance(real, str) else None
             if listed is None:
                 return known if model in VARIANTS else None
             if not listed:
@@ -282,12 +344,27 @@ def native(services: ModelServices) -> ProviderProfile:
         ) -> tuple[dict[str, Any], dict[str, Any]]:
             # Titles, compaction summaries and image descriptions skip the plugin's middleware, and Hermes
             # doesn't always strip "-900k" there, so the real id goes in here. Overriding this
-            # hook turns off Hermes' own reasoning field: add it back.
-            from agent.reasoning_effort import generic_nested_reasoning
+            # hook turns off Hermes' own reasoning field: add it back. Hermes then lowers the effort by model id alone,
+            # so pick one that both the gateway's list and Hermes accept, or send none.
+            from agent.reasoning_effort import (
+                clamp_reasoning_config,
+                codex_supported_efforts,
+                generic_nested_reasoning,
+            )
 
-            model = context.get("model")
-            real = {"model": _real(model)} if _real(model) != model else {}
-            return generic_nested_reasoning(reasoning_config), real
+            model, url = context.get("model"), str(context.get("base_url") or "").strip().rstrip("/")
+            real = _real(model)
+            efforts = self.supported_reasoning_efforts(real)
+            if url and url != (_configured(services) or ("",))[0]:  # the list is another gateway's
+                efforts = None
+            if reasoning_config and isinstance(reasoning_config, dict) and efforts is not None:  # {} sends nothing
+                efforts = [effort for effort in efforts if effort in codex_supported_efforts(real)]
+                if reasoning_config.get("enabled") is not False:
+                    asked = {**reasoning_config, "effort": reasoning_config.get("effort") or "medium"}
+                    reasoning_config = clamp_reasoning_config(asked, efforts) if set(efforts) - {"none"} else None
+                elif "none" not in efforts:
+                    reasoning_config = None
+            return generic_nested_reasoning(reasoning_config), {"model": real} if real != model else {}
 
     return Native(
         name="codex-lb-native",

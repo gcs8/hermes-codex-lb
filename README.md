@@ -104,14 +104,24 @@ can save that combination. If it's already your default:
 ### What each model can do
 
 The provider reads the gateway's `/v1/models` each time Hermes loads the model list, and keeps the last copy in
-`cache/codex-lb-native-models.json` in your Hermes profile (model facts only, no key or address). From it Hermes
-learns which models take images and which reasoning efforts they accept. Models added to the gateway later work
-the same way. After installing or updating the plugin, choose **Refresh models** once in the model picker.
+`cache/codex-lb-native-models.json` in your Hermes profile. From it Hermes learns each model's context size, whether
+it takes images and which reasoning efforts it accepts. Models added to the gateway later work the same way. The
+copy is used only with the gateway URL and key it came from, and stays in use while that gateway is down. After
+installing or updating the plugin, or changing the URL or key, choose **Refresh models** once in the model picker.
+Until then only `gpt-6.3-astra` and its switches from `config.yaml` are listed.
 
 - **Audio needs a config line.** Hermes reads audio support only from `config.yaml` for this provider. Without
   `supports_audio: true`, it doesn't send a recording itself to the model. Add it only for models that list `audio`.
-- **Ultra** is sent as `max`. **Persistent** isn't available on this provider yet
-  ([NousResearch/hermes-agent#175015](https://github.com/NousResearch/hermes-agent/issues/175015)).
+- **Key in the two variables.** With a key from `hermes auth add` or another `model.base_url`, the plugin can't tell
+  which list applies and uses none.
+- **`plugins.isolation: host`:** Hermes reads image support and the offline list without your key there, so those stay
+  as they are before the first refresh.
+- **Removed models.** When the gateway answers with an empty list, 401 or 403, the plugin drops what it knew at once.
+  Hermes 1.1.2 can still show the old names after that first refresh. Close and reopen the picker, or refresh again.
+- **Ultra** is sent on your own turns as the highest effort the model lists, up to `max`. Titles, compaction summaries
+  and image descriptions are also held to Hermes' own limit for the model: `xhigh` at most for `gpt-6-astra` and
+  models Hermes doesn't know. **Persistent** isn't available on this
+  provider yet ([NousResearch/hermes-agent#175015](https://github.com/NousResearch/hermes-agent/issues/175015)).
 
 ### Optional: audio, and Fast and 900K switches in the model picker
 
@@ -218,11 +228,11 @@ What to expect:
 - **Network, `codex-lb-native`:** when you select it, Hermes sends your conversation, including
   images and tool results, to `CODEX_LB_NATIVE_BASE_URL` with `CODEX_LB_NATIVE_API_KEY`. Once both
   are set, Hermes may also request that URL's `/models` list and `/usage` pool remaining percentages
-  for the model picker and `/usage`.
+  for the model picker and `/usage`. Audio is sent only for models you give `supports_audio: true`.
 - **Model requests:** adds `service_tier: "priority"` to requests bound for any configured URL in
   `base_urls`, only while fast mode is on for that session, and to `codex-lb-native` requests while the
-  model picker's Fast switch is on. The priority tier uses more of your
-  subscription quota.
+  model picker's Fast switch is on. If you add `gpt-6.2-sol-ultrafast` to `config.yaml` and pick it, requests carry
+  `service_tier: "ultrafast"` instead. Both tiers use more of your subscription quota, Ultrafast far more.
 - **Native session affinity:** `native_session_affinity: true` sends a stable `session-id` on
   text and image requests to configured `codex-lb-native` URLs. The UUID derives from the gateway URL
   and Hermes session ID. Requests sharing a session ID share this tag. A new ID starts a new session.
@@ -238,6 +248,8 @@ What to expect:
   `read_write` mode and only after you confirm in the dialog. Redeems are logged locally.
 - **Local storage:** `plugin-data/codex-lb/state.db` in your Hermes profile: per-session fast
   mode, reported-tier counts and the redeem log. No prompts or responses are stored.
+  `cache/codex-lb-native-models.json`: model ids, context sizes, image support, efforts and tiers from the gateway,
+  with a SHA-256 fingerprint of its URL and key, not the values.
 - **Read-only is enforced by codex-lb only on gcs8/codex-lb.** There, a key without
   "Allow reset-credit redemption" cannot redeem (gcs8/codex-lb#2 shipped 2026-10-16).
   Upstream codex-lb lets any key that can read usage also redeem, so against upstream use a
