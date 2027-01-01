@@ -11,6 +11,8 @@ import urllib.request
 from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -467,3 +469,101 @@ def test_picker_variants_switch_validate_and_leave_side_calls_as_they_were(tmp_p
         ({"enabled": False}, {"enabled": False}),
     ):
         assert extras(base, given) == ({"reasoning": sent}, {})
+
+
+def test_gateway_model_list_decides_what_each_model_can_do(tmp_path, monkeypatch, usage_server):
+    """Without this, images are dropped, "max" is lowered and ids the gateway doesn't have are offered."""
+    monkeypatch.setenv("HERMES_DISABLE_LAZY_INSTALLS", "1")
+    from agent.auxiliary_client import _build_call_kwargs, _responses_fields_from_extra_body
+    from agent.image_routing import decide_image_input_mode
+    from agent.media_input import decide_media_input_mode
+    from agent.model_metadata import get_model_context_length
+    from agent.transports.codex import ResponsesApiTransport
+    from hermes_cli.models import probe_profile_catalog
+    from providers import get_provider_profile
+
+    url, state = usage_server
+    name, key = "codex-lb-native", "dummy-catalog-key-0001"
+    home = tmp_path / ".hermes"
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    shutil.copytree(Path(os.environ["CODEX_LB_PLUGIN_DIR"]), home / "plugins/codex-lb")
+    monkeypatch.setenv("CODEX_LB_NATIVE_API_KEY", key)
+    monkeypatch.setenv("CODEX_LB_NATIVE_BASE_URL", url)
+    switches = ("gpt-6.3-astra-fast", "gpt-6.2-sol-fast", "gpt-6.2-sol-ultrafast", "gpt-6.1-sol-fast")
+    config = {
+        "plugins": {"enabled": ["codex-lb"]},
+        "providers": {name: {"models": {**{model: {} for model in switches}, "gpt-9": {"supports_audio": True}}}},
+    }
+    (home / "config.yaml").write_text(json.dumps(config))
+
+    def row(model, inputs, window, efforts, tiers=()):
+        return {"id": model, "supports_reasoning": bool(efforts), "metadata": {
+            "input_modalities": inputs, "context_window": window, "service_tiers": [{"id": tier} for tier in tiers],
+            "supported_reasoning_levels": [{"effort": effort} for effort in efforts]}}
+
+    def sent(model, effort):
+        kwargs = ResponsesApiTransport().build_kwargs(
+            model, [{"role": "user", "content": "hi"}], [], provider=name, base_url=url,
+            reasoning_config={"enabled": True, "effort": effort})
+        return (kwargs.get("reasoning") or {}).get("effort")
+
+    levels = ["low", "high", "xhigh", "max", "ultra", "persistent"]
+    state["body"] = json.dumps({"data": [
+        row("gpt-6.2-sol", ["text", "image"], 500_000, levels, ("priority", "ultrafast")),
+        row("gpt-6.1-sol", ["text", "image"], 500_000, levels),  # no priority tier: no Fast switch
+        row("gpt-9", ["text", "image", "audio"], 640_000, ["low", "max", "later"], ("priority",)),
+        row("words-only", ["text"], 64_000, []),
+        {"id": "no-facts", "metadata": {"input_modalities": None, "supported_reasoning_levels": [{"effort": None}]}},
+        "junk",
+    ]}).encode()
+    profile = get_provider_profile(name)
+    listed = ["gpt-6.2-sol", "gpt-6.2-sol-fast", "gpt-6.2-sol-ultrafast", "gpt-6.1-sol", "gpt-9", "words-only",
+              "no-facts"]
+    assert probe_profile_catalog(name, profile, key, url) == listed  # no Astra: this key doesn't have it
+
+    cfg = json.loads((home / "config.yaml").read_text())
+    images = {model: decide_image_input_mode(name, model, cfg) for model in listed}
+    assert images == {**dict.fromkeys(listed, "native"), "words-only": "text", "no-facts": "text"}
+    # Hermes takes audio support from config, not from the provider.
+    assert decide_media_input_mode("audio", name, "gpt-9", cfg, api_mode="codex_responses") == "native"
+    assert get_model_context_length("gpt-6.2-sol-ultrafast", base_url=url, provider=name) == 500_000
+    assert [sent("gpt-9", effort) for effort in ("max", "ultra", "persistent", "high")] == ["max", "max", "max", "low"]
+    assert sent("gpt-6.2-sol-fast", "max") == "max" and sent("words-only", "max") is None
+    assert sent("no-facts", "max") == "xhigh"  # nothing stated: what Hermes does by itself
+
+    def side_call(model, effort):  # a compaction summary, as Hermes puts it on the wire
+        call = _build_call_kwargs(name, model, [{"role": "user", "content": "hi"}], base_url=url, task="compression",
+                                  reasoning_config={"enabled": True, "effort": effort})
+        fields = _responses_fields_from_extra_body(
+            call.get("extra_body"), call["model"], url, SimpleNamespace(is_codex_backend=False), False)
+        return call["model"], (fields.get("reasoning") or {}).get("effort"), fields.get("service_tier")
+
+    assert side_call("gpt-9", "high") == ("gpt-9", "low", None)
+    assert side_call("words-only", "high") == ("words-only", None, None)
+    assert side_call("gpt-6.2-sol-ultrafast", "high") == ("gpt-6.2-sol", "high", None)
+
+    # The gateway being down keeps the last list; the saved copy has neither the key nor the address.
+    state["status"] = 500
+    assert probe_profile_catalog(name, profile, key, url) == listed
+    saved = (home / "cache/codex-lb-native-models.json").read_text()
+    assert key not in saved and url not in saved
+    assert profile.fetch_models(api_key=key, base_url=profile.base_url) is None  # no gateway set: no request
+
+    # Another key or gateway gets nothing from that list, and the first one still has it afterwards.
+    for variable, other in (("CODEX_LB_NATIVE_API_KEY", "dummy-other-key"), ("CODEX_LB_NATIVE_BASE_URL", URL)):
+        with monkeypatch.context() as changed:
+            changed.setenv(variable, other)
+            assert profile.fallback_models == ("gpt-6.3-astra", "gpt-6.3-astra-fast")
+            assert "gpt-6.2-sol" not in profile.model_capabilities
+            assert profile.supported_reasoning_efforts("gpt-9") is None
+    assert list(profile.fallback_models) == listed
+
+    # What the gateway takes away stays away, also when the list can't be saved or the key is refused.
+    state["status"] = 200
+    state["body"] = json.dumps({"data": [row("gpt-9", ["text"], 64_000, [])]}).encode()
+    with monkeypatch.context() as readonly:
+        readonly.setattr(Path, "replace", Mock(side_effect=PermissionError))
+        assert probe_profile_catalog(name, profile, key, url) == ["gpt-9"]
+    assert profile.model_capabilities["gpt-9"]["supports_vision"] is False
+    state["status"] = 401
+    assert not probe_profile_catalog(name, profile, key, url) and profile.model_capabilities == {}

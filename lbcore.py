@@ -666,18 +666,19 @@ def get_fast(session_id: str, cfg: Mapping[str, Any] | None = None) -> str:
 
 _DEFAULT_GET_FAST = get_fast
 
-# Ids only Hermes knows, listed by codex-lb-native so the model picker shows a Fast switch.
-# Hermes turns ``-900k`` back into the real id itself on a chat's own requests.
-NATIVE_FAST_MODELS = {"gpt-6.3-astra-fast": "gpt-6.3-astra"}
+# Ids only Hermes knows, listed by codex-lb-native for the model picker: {id: (real model, service tier)}.
+# codex-lb-native/__init__.py says which models are here. Hermes turns ``-900k`` back into the real id itself
+# on a chat's own requests.
+NATIVE_TIER_MODELS = {
+    **{f"{model}-fast": (model, PRIORITY) for model in (
+        "gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-sol", "gpt-6-astra", "gpt-5.6-sol",
+        "gpt-5.6-terra", "gpt-5.6-luna")},
+    "gpt-6.2-sol-ultrafast": ("gpt-6.2-sol", "ultrafast"),
+}
 
 
-def native_fast_base(provider: Any, model: Any) -> str | None:
-    """The real model behind a codex-lb-native ``-fast`` id, or None for anything else."""
-    return NATIVE_FAST_MODELS.get(model) if provider == NATIVE_PROVIDER and isinstance(model, str) else None
-
-
-def picker_fast(session_id: str) -> bool | None:
-    """Whether the model picker's Fast switch is on, from the model Hermes saved for this session.
+def picker_tier(session_id: str) -> str | None:
+    """The tier the model picked for this session asks for, "" if none, from the model Hermes saved for it.
 
     None if Hermes hasn't saved it yet, as in a new session before its first message.
     """
@@ -689,7 +690,9 @@ def picker_fast(session_id: str) -> bool | None:
             row = conn.execute("SELECT billing_provider, model FROM sessions WHERE id = ?", (session_id,)).fetchone()
     except Exception:  # no saved sessions yet, or a Hermes that stores them differently
         return None
-    return native_fast_base(*row) is not None if row and all(row) else None
+    if not row or not all(row):
+        return None
+    return NATIVE_TIER_MODELS.get(row[1], ("", ""))[1] if row[0] == NATIVE_PROVIDER else ""
 
 
 def set_fast(session_id: str, value: str) -> None:

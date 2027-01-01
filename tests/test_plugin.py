@@ -79,19 +79,26 @@ def test_fast_on_adds_priority_only_for_codex_lb(plugin):
 
 
 def test_picker_fast_id_becomes_the_real_model_at_the_priority_tier(plugin):
-    def send(request, provider="codex-lb-native", url="http://native.test/v1"):
-        out = plugin.mod._on_native_fast(request=request, provider=provider, base_url=url, session_id="s1")
+    def send(request, provider="codex-lb-native", url="http://native.test/v1", platform="desktop"):
+        out = plugin.mod._on_native_fast(
+            request=request, provider=provider, base_url=url, session_id="s1", platform=platform)
         return out and out["request"]
 
     fast = {**_request(), "model": "gpt-6.3-astra-fast", "prompt_cache_key": "pck_a"}
     assert send(fast) == {**fast, "model": "gpt-6.3-astra", "service_tier": "priority"}
     assert fast["model"] == "gpt-6.3-astra-fast"  # a copy, not an edit
+    ultra = send({**fast, "model": "gpt-6.2-sol-ultrafast"})
+    assert (ultra["model"], ultra["service_tier"]) == ("gpt-6.2-sol", "ultrafast")  # never lowered to priority
     assert send({**fast, "service_tier": "flex"})["service_tier"] == "flex"
     assert "service_tier" not in send({**fast, "extra_body": {"service_tier": "flex"}})
-    for model in ("gpt-6.3-astra", "gpt-6.3-astra-900k", "gpt-x-fast", None, ["gpt-6.3-astra-fast"]):
+    for model in ("gpt-6.3-astra", "gpt-6.3-astra-900k", "gpt-x-fast", "gpt-6.3-astra-ultrafast", None,
+                  ["gpt-6.3-astra-fast"]):
         assert send({**fast, "model": model}) is None
     assert send(fast, provider="openai-codex") is None and send(None) is None
-    assert send(fast, provider="custom", url=BASE) == send(fast)  # a subagent pointed at the gateway by URL
+    # A subagent pointed at the gateway by URL. Another provider's own chat on that URL isn't ours to change.
+    assert send(fast, provider="custom", url=BASE, platform="subagent") == send(fast)
+    assert send(fast, provider="custom", url=BASE) is None
+    assert send(fast, provider="custom", url="http://other.test/v1", platform="subagent") is None
 
     # It has to run first: the next one sees the tier and still splits subagent cache keys.
     ctx = Mock()

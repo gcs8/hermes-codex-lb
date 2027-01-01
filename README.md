@@ -101,19 +101,50 @@ can save that combination. If it's already your default:
    URL or absent.
 3. Start a new session and select `codex-lb-native` with `--session` as above.
 
-### Optional: Fast and 900K switches in the model picker
+### What each model can do
 
-The provider lists `gpt-6.3-astra-fast` and `gpt-6.3-astra-900k` next to `gpt-6.3-astra`. Hermes Desktop
-is built to show such ids as **Fast** and **900K** switches on the base model's row. Both are off until you
-turn them on. They aren't real models: the plugin or Hermes puts the real id back before sending.
-To let Hermes select them, and to compact at a different size with 900K on, add this to `config.yaml`:
+The provider reads the gateway's `/v1/models` each time Hermes loads the model list, and keeps the last copy in
+`cache/codex-lb-native-models.json` in your Hermes profile. From it Hermes learns each model's context size, whether
+it takes images and which reasoning efforts it accepts. Models added to the gateway later work the same way. The
+copy is used only with the gateway URL and key it came from, and stays in use while that gateway is down. After
+installing or updating the plugin, or changing the URL or key, choose **Refresh models** once in the model picker.
+Until then only `gpt-6.3-astra` and its switches from `config.yaml` are listed.
+
+- **Audio needs a config line.** Hermes reads audio support only from `config.yaml` for this provider. Without
+  `supports_audio: true`, it doesn't send a recording itself to the model. Add it only for models that list `audio`.
+- **Key in the two variables.** With a key from `hermes auth add` or another `model.base_url`, the plugin can't tell
+  which list applies and uses none.
+- **`plugins.isolation: host`:** Hermes reads image support and the offline list without your key there, so those stay
+  as they are before the first refresh.
+- **Removed models.** When the gateway answers with an empty list, 401 or 403, the plugin drops what it knew at once.
+  Hermes 1.1.2 can still show the old names after that first refresh. Close and reopen the picker, or refresh again.
+- **Ultra** is sent on your own turns as the highest effort the model lists, up to `max`. Titles, compaction summaries
+  and image descriptions are also held to Hermes' own limit for the model: `xhigh` at most for `gpt-6-astra` and
+  models Hermes doesn't know. **Persistent** isn't available on this
+  provider yet ([NousResearch/hermes-agent#175015](https://github.com/NousResearch/hermes-agent/issues/175015)).
+
+### Optional: audio, and Fast and 900K switches in the model picker
+
+Ids ending in `-fast` and `-900k` show up in Hermes Desktop as **Fast** and **900K** switches on the base
+model's row. `gpt-6.2-sol-ultrafast` gets its own row. All are off until you pick them. They aren't real models:
+the plugin or Hermes puts the real id back before sending. An id is listed only if it's in `config.yaml` and the
+gateway lists the model with that tier. Keep the lines you want:
 
 ```yaml
 providers:
   codex-lb-native:
     models:            # only this key: no URL or API key here
-      gpt-6.3-astra-fast: {}
-      gpt-6.3-astra-900k: {}
+      gpt-6.3-astra: {supports_audio: true}
+      gpt-6.3-astra-fast: {supports_audio: true}
+      gpt-6.3-astra-900k: {supports_audio: true}
+      gpt-6.2-astra-fast: {}
+      gpt-6.2-sol-fast: {}
+      gpt-6.2-sol-ultrafast: {}   # costs far more quota than Fast
+      gpt-6.1-sol-fast: {}
+      gpt-6-astra-fast: {}
+      gpt-5.6-sol-fast: {}
+      gpt-5.6-terra-fast: {}
+      gpt-5.6-luna-fast: {}
 compression:
   model_thresholds:
     "codex-lb-native:gpt-6.3-astra": 0.27        # about 243K, also used with Fast on
@@ -121,7 +152,8 @@ compression:
 ```
 
 - **One at a time.** Fast and 900K can't both be on.
-- **Fast** asks for the priority tier on the conversation and on subagents that use its model, not on
+- **Other models** with a priority tier have no switch. Use `/lbfast on` for those.
+- **Fast** asks for the priority tier (**Ultrafast** for the `ultrafast` tier) on the conversation and on subagents that use its model, not on
   subagents set to their own model, titles, compaction summaries or image descriptions. It wins over `/lbfast off` and `auto`. After a switch,
   `/lbfast status` may show the old state until your next message.
 - **Set the effort after switching.** Hermes puts it back to your default when Fast or 900K changes.
@@ -130,8 +162,8 @@ compression:
 - **900K** only changes when Hermes compacts. Without the second threshold line it compacts like the base model.
 - **Switching** changes the model name in the system prompt, so the cached prefix isn't reused until you
   switch back. Turning Fast on or off also leaves out encrypted reasoning made under the other id.
-- **Your gateway must accept `gpt-6.3-astra-fast`.** The final summary Hermes asks for at its step limit
-  skips the plugin and sends that name. codex-lb needs
+- **Your gateway must accept the suffixed ids.** The final summary Hermes asks for at its step limit
+  skips the plugin and sends that name. For Astra 6.3, codex-lb needs
   [gcs8/codex-lb#117](https://github.com/gcs8/codex-lb/pull/117) for this, or that summary fails.
 
 ### Optional: leave out images from earlier turns
@@ -196,11 +228,11 @@ What to expect:
 - **Network, `codex-lb-native`:** when you select it, Hermes sends your conversation, including
   images and tool results, to `CODEX_LB_NATIVE_BASE_URL` with `CODEX_LB_NATIVE_API_KEY`. Once both
   are set, Hermes may also request that URL's `/models` list and `/usage` pool remaining percentages
-  for the model picker and `/usage`.
+  for the model picker and `/usage`. Audio is sent only for models you give `supports_audio: true`.
 - **Model requests:** adds `service_tier: "priority"` to requests bound for any configured URL in
   `base_urls`, only while fast mode is on for that session, and to `codex-lb-native` requests while the
-  model picker's Fast switch is on. The priority tier uses more of your
-  subscription quota.
+  model picker's Fast switch is on. If you add `gpt-6.2-sol-ultrafast` to `config.yaml` and pick it, requests carry
+  `service_tier: "ultrafast"` instead. Both tiers use more of your subscription quota, Ultrafast far more.
 - **Native session affinity:** `native_session_affinity: true` sends a stable `session-id` on
   text and image requests to configured `codex-lb-native` URLs. The UUID derives from the gateway URL
   and Hermes session ID. Requests sharing a session ID share this tag. A new ID starts a new session.
@@ -216,6 +248,8 @@ What to expect:
   `read_write` mode and only after you confirm in the dialog. Redeems are logged locally.
 - **Local storage:** `plugin-data/codex-lb/state.db` in your Hermes profile: per-session fast
   mode, reported-tier counts and the redeem log. No prompts or responses are stored.
+  `cache/codex-lb-native-models.json`: model ids, context sizes, image support, efforts and tiers from the gateway,
+  with an HMAC-SHA256 tag of the gateway URL, keyed by the API key. Neither value is stored in the catalog.
 - **Read-only is enforced by codex-lb only on gcs8/codex-lb.** There, a key without
   "Allow reset-credit redemption" cannot redeem (gcs8/codex-lb#2 shipped 2026-10-16).
   Upstream codex-lb lets any key that can read usage also redeem, so against upstream use a
