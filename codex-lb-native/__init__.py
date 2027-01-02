@@ -166,26 +166,67 @@ def _usable(facts: Any) -> bool:
             and all(isinstance(facts.get(name, []), list) for name in ("efforts", "tiers")))
 
 
-# {file: (its stamp when read or written, what it holds)}. After a failed write this is newer than the file.
+def _capabilities(models: dict[str, dict[str, Any]] | None) -> dict[str, dict[str, Any]]:
+    known = {  # what Astra has before the first model list
+        model: {"context_window": 900_000, "supports_tools": True, "supports_vision": True,
+                "supports_reasoning": True}
+        for model in (MODEL, FAST, LARGE) if models is None or MODEL in models
+    }
+    models = models or {}
+    for model in (*models, *(variant for variant in VARIANTS if _real(variant) in models)):
+        facts = models[_real(model)]
+        found = {"context_window": 900_000 if model in (FAST, LARGE) else facts.get("context"),
+                 "supports_vision": facts.get("vision"),
+                 "supports_reasoning": bool(facts["efforts"]) if "efforts" in facts else None}
+        found = {name: value for name, value in found.items() if value is not None}
+        if model == MODEL:  # its window here stays as it was
+            found.pop("context_window", None)
+        if found or model in known:
+            known[model] = {**known.get(model, {}), **found}
+    return known
+
+
+_DEFAULT_CAPABILITIES = _capabilities(None)
+
+
+def _prepare_catalog(saved: Any) -> tuple[str, dict[str, dict[str, Any]], dict[str, dict[str, Any]]] | None:
+    if not isinstance(saved, dict):
+        return None
+    route, models = saved.get("route"), saved.get("models")
+    if not isinstance(route, str) or not isinstance(models, dict) or not all(map(_usable, models.values())):
+        return None
+    clean = {model: facts for model, facts in models.items() if model not in VARIANTS}
+    return route, clean, _capabilities(clean)
+
+
+# {file: (its stamp when read or written, prepared (route, models, capabilities))}.
+# After a failed write this is newer than the file.
 _catalogs: dict[Path, tuple[tuple[int, int] | None, Any]] = {}
 
 
-def _catalog(services: ModelServices) -> dict[str, dict[str, Any]] | None:
-    """The model list the configured gateway last gave the configured key. None if there isn't one, {} if it offers
-    nothing. On disk because chats run in processes that never fetch it. Called on every request: no network."""
-    configured = _configured(services)
+def _catalog(
+    services: ModelServices, configured: tuple[str, str] | None = None
+) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]] | None:
+    """Validated (models, capabilities) the configured gateway last gave the configured key, or None.
+    On disk because chats run in processes that never fetch it. Called on every request: no network."""
+    if configured is None:
+        configured = _configured(services)
     if configured is None:
         return None
     try:
         path = _catalog_path()
         stamp = _stamp(path)
-        if path not in _catalogs or _catalogs[path][0] != stamp:
-            _catalogs[path] = (stamp, json.loads(path.read_text(encoding="utf-8")))
-        saved = _catalogs[path][1]
-        models = saved["models"] if saved["route"] == _route(*configured) else None
-        if not isinstance(models, dict) or not all(map(_usable, models.values())):
+        entry = _catalogs.get(path)
+        if entry is None or entry[0] != stamp:
+            if stamp is None:
+                _catalogs.pop(path, None)
+                return None
+            entry = (stamp, _prepare_catalog(json.loads(path.read_text(encoding="utf-8"))))
+            _catalogs[path] = entry
+        prepared = entry[1]
+        if prepared is None or prepared[0] != _route(*configured):
             return None
-        return {model: facts for model, facts in models.items() if model not in VARIANTS}
+        return prepared[1], prepared[2]
     except (OSError, ValueError, KeyError, TypeError):
         return None
 
@@ -204,7 +245,7 @@ def _save_catalog(route: str, models: dict[str, dict[str, Any]]) -> None:
         stamp = _stamp(path)
         with suppress(OSError):
             part.unlink(missing_ok=True)
-    _catalogs[path] = (stamp, saved)
+    _catalogs[path] = (stamp, _prepare_catalog(saved))
 
 
 def _listed(models: dict[str, dict[str, Any]]) -> list[str]:
@@ -228,14 +269,28 @@ def _listed(models: dict[str, dict[str, Any]]) -> list[str]:
     return listed
 
 
+def _supported_efforts(model: str | None, models: dict[str, dict[str, Any]] | None) -> tuple[str, ...] | None:
+    from agent.reasoning_effort import OPENAI_COMPAT_WIRE_EFFORTS, codex_supported_efforts
+
+    real = _real(model)
+    known = codex_supported_efforts(real)
+    listed = (models or {}).get(real, {}).get("efforts") if isinstance(real, str) else None
+    if listed is None:
+        return known if model in VARIANTS else None
+    if not listed:
+        return ()
+    levels = tuple(level for level in listed if level in OPENAI_COMPAT_WIRE_EFFORTS)
+    return (("none",) if "none" in known and "none" not in levels else ()) + levels if levels else None
+
+
 def native(services: ModelServices) -> ProviderProfile:
     class Native(ProviderProfile):
         # Hermes reads these two fields when it needs them, so they can follow the gateway's model list.
         # ProviderProfile's constructor also assigns them, which the setters ignore.
         @property
         def fallback_models(self) -> tuple[str, ...]:
-            models = _catalog(services)
-            return tuple(_listed({MODEL: {"tiers": ["priority"]}} if models is None else models))
+            entry = _catalog(services)
+            return tuple(_listed({MODEL: {"tiers": ["priority"]}} if entry is None else entry[0]))
 
         @fallback_models.setter
         def fallback_models(self, _value: Any) -> None:
@@ -243,24 +298,8 @@ def native(services: ModelServices) -> ProviderProfile:
 
         @property
         def model_capabilities(self) -> dict[str, dict[str, Any]]:
-            models = _catalog(services)
-            known = {  # what Astra has before the first model list
-                model: {"context_window": 900_000, "supports_tools": True, "supports_vision": True,
-                        "supports_reasoning": True}
-                for model in (MODEL, FAST, LARGE) if models is None or MODEL in models
-            }
-            models = models or {}
-            for model in (*models, *(variant for variant in VARIANTS if _real(variant) in models)):
-                facts = models[_real(model)]
-                found = {"context_window": 900_000 if model in (FAST, LARGE) else facts.get("context"),
-                         "supports_vision": facts.get("vision"),
-                         "supports_reasoning": bool(facts["efforts"]) if "efforts" in facts else None}
-                found = {name: value for name, value in found.items() if value is not None}
-                if model == MODEL:  # its window here stays as it was
-                    found.pop("context_window", None)
-                if found or model in known:
-                    known[model] = {**known.get(model, {}), **found}
-            return known
+            entry = _catalog(services)
+            return _DEFAULT_CAPABILITIES if entry is None else entry[1]
 
         @model_capabilities.setter
         def model_capabilities(self, _value: Any) -> None:
@@ -322,23 +361,17 @@ def native(services: ModelServices) -> ProviderProfile:
             # Hermes doesn't read model_capabilities for this. It finds Astra's window itself.
             if model in (FAST, LARGE):
                 return 900_000
-            return None if model == MODEL else (_catalog(services) or {}).get(_real(model), {}).get("context")
+            if model == MODEL:
+                return None
+            entry = _catalog(services)
+            return entry[0].get(_real(model), {}).get("context") if entry is not None else None
 
         def supported_reasoning_efforts(self, model: str | None) -> tuple[str, ...] | None:
             # Hermes picks these by model id before the plugin restores the real one, and lowers "max" for ids
             # it doesn't know. The gateway's list decides, except that it never mentions "none" (thinking off),
             # and "ultra" and "persistent" are client modes, not values to send.
-            from agent.reasoning_effort import OPENAI_COMPAT_WIRE_EFFORTS, codex_supported_efforts
-
-            real = _real(model)
-            known = codex_supported_efforts(real)
-            listed = (_catalog(services) or {}).get(real, {}).get("efforts") if isinstance(real, str) else None
-            if listed is None:
-                return known if model in VARIANTS else None
-            if not listed:
-                return ()
-            levels = tuple(level for level in listed if level in OPENAI_COMPAT_WIRE_EFFORTS)
-            return (("none",) if "none" in known and "none" not in levels else ()) + levels if levels else None
+            entry = _catalog(services)
+            return _supported_efforts(model, entry[0] if entry is not None else None)
 
         def build_api_kwargs_extras(
             self, *, reasoning_config: dict[str, Any] | None = None, **context: Any
@@ -355,16 +388,20 @@ def native(services: ModelServices) -> ProviderProfile:
 
             model, url = context.get("model"), str(context.get("base_url") or "").strip().rstrip("/")
             real = _real(model)
-            efforts = self.supported_reasoning_efforts(real)
-            if url and url != (_configured(services) or ("",))[0]:  # the list is another gateway's
-                efforts = None
-            if reasoning_config and isinstance(reasoning_config, dict) and efforts is not None:  # {} sends nothing
-                efforts = [effort for effort in efforts if effort in codex_supported_efforts(real)]
-                if reasoning_config.get("enabled") is not False:
-                    asked = {**reasoning_config, "effort": reasoning_config.get("effort") or "medium"}
-                    reasoning_config = clamp_reasoning_config(asked, efforts) if set(efforts) - {"none"} else None
-                elif "none" not in efforts:
-                    reasoning_config = None
+            if reasoning_config and isinstance(reasoning_config, dict):  # {} sends nothing
+                configured = _configured(services)
+                if configured is not None and (not url or url == configured[0]):
+                    entry = _catalog(services, configured)
+                    efforts = _supported_efforts(real, entry[0] if entry is not None else None)
+                else:
+                    efforts = None
+                if efforts is not None:
+                    efforts = [effort for effort in efforts if effort in codex_supported_efforts(real)]
+                    if reasoning_config.get("enabled") is not False:
+                        asked = {**reasoning_config, "effort": reasoning_config.get("effort") or "medium"}
+                        reasoning_config = clamp_reasoning_config(asked, efforts) if set(efforts) - {"none"} else None
+                    elif "none" not in efforts:
+                        reasoning_config = None
             return generic_nested_reasoning(reasoning_config), {"model": real} if real != model else {}
 
     return Native(
