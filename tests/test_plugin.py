@@ -80,7 +80,7 @@ def test_fast_on_adds_priority_only_for_codex_lb(plugin):
 
 def test_picker_fast_id_becomes_the_real_model_at_the_priority_tier(plugin):
     def send(request, provider="codex-lb-native", url="http://native.test/v1", platform="desktop"):
-        out = plugin.mod._on_native_fast(
+        out = plugin.mod._on_llm_request(
             request=request, provider=provider, base_url=url, session_id="s1", platform=platform)
         return out and out["request"]
 
@@ -96,22 +96,26 @@ def test_picker_fast_id_becomes_the_real_model_at_the_priority_tier(plugin):
         assert send({**fast, "model": model}) is None
     assert send(fast, provider="openai-codex") is None and send(None) is None
     # A subagent pointed at the gateway by URL. Another provider's own chat on that URL isn't ours to change.
-    assert send(fast, provider="custom", url=BASE, platform="subagent") == send(fast)
+    assert send(fast, provider="custom", url=BASE, platform="subagent") == {
+        **send(fast), "prompt_cache_key": plugin.core.subagent_cache_key("pck_a", "s1"),
+    }
     assert send(fast, provider="custom", url=BASE) is None
     assert send(fast, provider="custom", url="http://other.test/v1", platform="subagent") is None
 
-    # It has to run first: the next one sees the tier and still splits subagent cache keys.
+    # One llm_request callback handles the picker tier before subagent cache keys and image retention.
     ctx = Mock()
     plugin.mod.register(ctx)
     chain = [call.args[1] for call in ctx.register_middleware.call_args_list if call.args[0] == "llm_request"]
-    assert chain == [plugin.mod._on_native_fast, plugin.mod._on_llm_request]
-    child = plugin.mod._on_llm_request(send(fast), BASE, "child", platform="subagent", provider="codex-lb-native")
+    assert chain == [plugin.mod._on_llm_request]
+    child = plugin.mod._on_llm_request(fast, BASE, "child", platform="subagent", provider="codex-lb-native")
     assert child["request"]["model"] == "gpt-6.3-astra" and child["request"]["service_tier"] == "priority"
     assert child["request"]["prompt_cache_key"] == plugin.core.subagent_cache_key("pck_a", "child")
 
     plugin.cfg["image_retention"] = "turn"
-    images = send({**fast, "input": [*_image_history(), _user("second")]})
-    assert _sent_images(plugin, images["input"], request=images) == []
+    images = {**fast, "input": [*_image_history(), _user("second")]}
+    out = _image_call(plugin, images["input"], request=images)["request"]
+    assert out["model"] == "gpt-6.3-astra" and out["service_tier"] == "priority"
+    assert _images(out["input"]) == []
 
 
 def test_lbfast_reports_the_pickers_fast_switch(plugin):
@@ -1808,7 +1812,6 @@ def test_register_wires_middleware_and_command(plugin):
 
     plugin.mod.register(_Ctx())
     assert middleware == [
-        ("llm_request", plugin.mod._on_native_fast),
         ("llm_request", plugin.mod._on_llm_request),
         ("llm_execution", plugin.mod._on_llm_execution),
     ]

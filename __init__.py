@@ -37,30 +37,6 @@ def _wants_priority(request: dict[str, Any], session_id: Any, api_call_count: An
         return False
 
 
-def _on_native_fast(
-    request: Any = None, provider: Any = None, base_url: Any = None, platform: Any = None, **_: Any
-) -> Any:
-    """Send a picker ``-fast`` or ``-ultrafast`` id as the real model at its tier. Runs before the rest."""
-    known = lbcore.NATIVE_TIER_MODELS.get(str(request.get("model"))) if isinstance(request, dict) else None
-    if known is None:
-        return None
-    if provider != lbcore.NATIVE_PROVIDER:
-        # A subagent sent to the same gateway by URL inherits the id under another provider name.
-        # Other providers' own chats on that URL keep the id they asked for.
-        try:
-            if platform != "subagent" or not lbcore.is_codex_lb_url(base_url):
-                return None
-        except Exception:
-            log.debug("Could not read the codex-lb settings", exc_info=True)
-            return None
-    base, tier = known
-    changes = {"model": base}
-    extra = request.get("extra_body")
-    if not (request.get("service_tier") or (isinstance(extra, Mapping) and extra.get("service_tier"))):
-        changes["service_tier"] = tier
-    return {"request": {**request, **changes}, "source": _SOURCE, "reason": f"{tier} tier picked in the model picker"}
-
-
 def _has_session_header(headers: Mapping, base_url: str) -> bool:
     """Hermes puts configured headers on the SDK client, outside the request dict."""
     from hermes_cli.config import get_custom_provider_extra_headers, load_config_readonly
@@ -90,14 +66,28 @@ def _on_llm_request(
     if not isinstance(request, dict):
         return None
     changes: dict[str, Any] = {}
-    reasons = []
+    reasons: list[str] = []
     try:
         target = lbcore._norm_url(base_url)
-        if not target:
-            return None
-        cfg = lbcore.settings()
-        if not lbcore.is_codex_lb_url(base_url, cfg):
-            return None
+        cfg = lbcore.settings() if target else None
+        is_lb = bool(target) and lbcore.is_codex_lb_url(base_url, cfg)
+    except Exception:
+        log.debug("Could not read the codex-lb settings", exc_info=True)
+        target, cfg, is_lb = "", None, False
+    # Send a picker -fast or -ultrafast id as the real model at its tier before the rest.
+    # A subagent sent to the gateway by URL inherits the id under another provider name;
+    # other providers' own chats on that URL keep the id they asked for.
+    known = lbcore.NATIVE_TIER_MODELS.get(str(request.get("model")))
+    if known is not None and (provider == lbcore.NATIVE_PROVIDER or (platform == "subagent" and is_lb)):
+        base, tier = known
+        changes["model"] = base
+        extra = request.get("extra_body")
+        if not (request.get("service_tier") or (isinstance(extra, Mapping) and extra.get("service_tier"))):
+            changes["service_tier"] = tier
+        reasons.append(f"{tier} tier picked in the model picker")
+    if not is_lb:
+        return {"request": {**request, **changes}, "source": _SOURCE, "reason": "; ".join(reasons)} if changes else None
+    try:
         if platform == "subagent" and lbcore.separate_subagent_keys(cfg):
             # extra_body wins on the wire, so a key there is the one to replace.
             extra = request.get("extra_body")
@@ -111,8 +101,8 @@ def _on_llm_request(
                 reasons.append("own cache key for this subagent")
     except Exception:
         log.debug("Could not read the codex-lb settings", exc_info=True)
-        return None
-    if _wants_priority(request, session_id, api_call_count, turn_id, cfg):
+        return {"request": {**request, **changes}, "source": _SOURCE, "reason": "; ".join(reasons)} if changes else None
+    if "service_tier" not in changes and _wants_priority(request, session_id, api_call_count, turn_id, cfg):
         changes["service_tier"] = lbcore.PRIORITY
         reasons.append("fast mode on for this session")
     native = provider == lbcore.NATIVE_PROVIDER and api_mode == "codex_responses"
@@ -218,7 +208,6 @@ def _lbfast(raw_args: str = "", session_id: str | None = None) -> str:
 
 
 def register(ctx) -> None:
-    ctx.register_middleware("llm_request", _on_native_fast)
     ctx.register_middleware("llm_request", _on_llm_request)
     ctx.register_middleware("llm_execution", _on_llm_execution)
     ctx.register_command(
